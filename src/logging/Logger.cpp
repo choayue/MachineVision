@@ -241,7 +241,6 @@ void Logger::appendEntry(const QString &level, const QString &source, const QStr
     m_text += line + "\n";
     trimText();
     appendToFile(level, source, msg);
-    emit newLog(line);
     emit textChanged();
     emit entryLogged(QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs),
                      level, source, msg);

@@ -33,9 +33,10 @@ public slots:
         }
         QVariant value;
         if (dataType == QLatin1String("float")) {
-            value = plc_tag_get_float64(tag, 0);
+            value = size == 8 ? plc_tag_get_float64(tag, 0)
+                              : plc_tag_get_float32(tag, 0);
         } else if (dataType == QLatin1String("bool")) {
-            value = plc_tag_get_int64(tag, 0) != 0;
+            value = plc_tag_get_int8(tag, 0) != 0;
         } else if (dataType == QLatin1String("string")) {
             const int length = plc_tag_get_string_length(tag, 0);
             QByteArray buffer(qMax(1, length + 1), '\0');
@@ -43,8 +44,19 @@ public slots:
             value = QString::fromUtf8(buffer.constData());
         } else if (size == 8) {
             value = qint64(plc_tag_get_int64(tag, 0));
+        } else if (size == 4) {
+            value = qint32(plc_tag_get_int32(tag, 0));
+        } else if (size == 2) {
+            value = qint16(plc_tag_get_int16(tag, 0));
         } else {
-            value = qint64(plc_tag_get_int64(tag, 0));
+            value = qint8(plc_tag_get_int8(tag, 0));
+        }
+        // getter 越界/失败会返回 0 并置错误码，必须检查，避免把错误值当成功上报
+        if (dataType != QLatin1String("string")
+                && plc_tag_status(tag) != PLCTAG_STATUS_OK) {
+            emit operationFailed(QString::fromUtf8(plc_tag_decode_error(plc_tag_status(tag))));
+            plc_tag_destroy(tag);
+            return;
         }
         plc_tag_destroy(tag);
         emit tagValueRead(tagName, value);
@@ -59,16 +71,24 @@ public slots:
                                  .arg(QString::fromUtf8(plc_tag_decode_error(tag))));
             return;
         }
+        const int size = plc_tag_get_size(tag);
         int status = PLCTAG_STATUS_OK;
         if (value.typeId() == QMetaType::Bool) {
-            status = plc_tag_set_int64(tag, 0, value.toBool() ? 1 : 0);
+            status = plc_tag_set_int8(tag, 0, value.toBool() ? 1 : 0);
         } else if (value.typeId() == QMetaType::Double
                    || value.typeId() == QMetaType::Float) {
-            status = plc_tag_set_float64(tag, 0, value.toDouble());
+            status = size == 8 ? plc_tag_set_float64(tag, 0, value.toDouble())
+                               : plc_tag_set_float32(tag, 0, float(value.toDouble()));
         } else if (value.typeId() == QMetaType::QString) {
             status = plc_tag_set_string(tag, 0, value.toString().toUtf8().constData());
-        } else {
+        } else if (size == 8) {
             status = plc_tag_set_int64(tag, 0, value.toLongLong());
+        } else if (size == 4) {
+            status = plc_tag_set_int32(tag, 0, value.toInt());
+        } else if (size == 2) {
+            status = plc_tag_set_int16(tag, 0, value.toInt());
+        } else {
+            status = plc_tag_set_int8(tag, 0, value.toInt());
         }
         if (status == PLCTAG_STATUS_OK)
             status = plc_tag_write(tag, timeoutMs);

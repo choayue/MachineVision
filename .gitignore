@@ -72,3 +72,8 @@ tools/dist/
 
 # macOS
 .DS_Store
+
+# Local tooling artifacts
+__pycache__/
+*.pyc
+work/

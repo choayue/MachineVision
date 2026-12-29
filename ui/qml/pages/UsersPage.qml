@@ -7,30 +7,37 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Dialogs
 import com.lcy.authManager
-import com.lcy.algorithmManager
+import com.lcy.core
 import "../logic/ExportUtils.js" as ExportUtils
 import "../components"
+import "../dialogs"
 
 Item {
     id: root
 
     property string selectedUserId: ""
     property string selectedUsername: ""
-    property bool selectedIsCurrent: false
+    property bool selectedRoleMissing: false
     property string createUserError: ""
     property string statusText: ""
     property int tabIndex: 0
+    property var detailRoleOptions: []
+    property var createRoleOptions: []
 
     ListModel { id: userModel }
     ListModel { id: auditModel }
 
     component PanelField: FluentTextField {
         Layout.fillWidth: true
-        Layout.preferredHeight: 36
+        Layout.preferredHeight: 38
+        font.pixelSize: Theme.fontBodyLarge
     }
 
     component ActionButton: FluentActionButton {
         compactButton: false
+    }
+
+    component FieldLabel: FluentFieldLabel {
     }
 
     readonly property bool canReadAudit: AuthManager.authenticated
@@ -38,6 +45,22 @@ Item {
     // 与后端 AuthManager 的能力检查保持一致：只有管理员能管理账号
     readonly property bool canManageUsers: AuthManager.authenticated
                                           && AuthManager.can("users.manage")
+    readonly property bool canManageRoles: AuthManager.authenticated
+                                           && AuthManager.can("roles.manage")
+    readonly property string statusTone: {
+        var text = String(statusText)
+        if (text.indexOf("失败") >= 0 || text.indexOf("不能") >= 0
+                || text.indexOf("无权") >= 0 || text.indexOf("至少") >= 0
+                || text.indexOf("已存在") >= 0 || text.indexOf("不正确") >= 0
+                || text.indexOf("错误") >= 0 || text.indexOf("无效") >= 0
+                || text.indexOf("不一致") >= 0 || text.indexOf("不存在") >= 0
+                || text.indexOf("无法") >= 0 || text.indexOf("没有") >= 0
+                || text.indexOf("请选择") >= 0 || text.indexOf("不包含") >= 0)
+            return "danger"
+        if (text.indexOf("已") >= 0 || text.indexOf("成功") >= 0)
+            return "success"
+        return "neutral"
+    }
 
     // 导出最近的安全审计记录为 CSV，供质量追溯或合规留档
     function auditCsv() {
@@ -70,6 +93,7 @@ Item {
 
     function refreshUsers() {
         userModel.clear()
+        root.createRoleOptions = root.buildRoleOptions("")
         const users = AuthManager.users || []
         for (let i = 0; i < users.length; ++i) {
             const user = users[i]
@@ -77,8 +101,10 @@ Item {
                 userId: user.id || "",
                 username: user.username || "",
                 displayName: user.displayName || "",
+                roleId: user.roleId || user.roleName || "",
                 role: Number(user.role || 1),
                 roleLabel: user.roleLabel || "",
+                roleMissing: user.roleMissing === true,
                 active: user.active === true,
                 mustChangePassword: user.mustChangePassword === true,
                 isCurrent: user.isCurrent === true
@@ -107,21 +133,56 @@ Item {
 
         const user = userModel.get(foundIndex)
         root.selectedUserId = user.userId
+        root.selectedRoleMissing = user.roleMissing === true
         userList.currentIndex = foundIndex
         displayNameField.text = user.displayName
-        roleBox.currentIndex = Math.max(0, roleBox.indexOfValue(user.role))
+        root.detailRoleOptions = root.buildRoleOptions(
+            user.roleMissing ? user.roleId : "")
+        roleBox.currentIndex = Math.max(
+            0, root.roleIndex(root.detailRoleOptions, user.roleId))
         activeCheck.checked = user.active
         activeCheck.enabled = !user.isCurrent
         resetPasswordField.text = ""
         root.selectedUsername = user.username
-        root.selectedIsCurrent = user.isCurrent
+    }
+
+    function buildRoleOptions(missingRoleId) {
+        const roles = AuthManager.roles() || []
+        const options = []
+        if (String(missingRoleId || "") !== "") {
+            options.push({
+                roleId: String(missingRoleId),
+                label: Language.text("未知角色"),
+                description: Language.text("角色目录中已不存在该角色"),
+                builtIn: false,
+                missing: true
+            })
+        }
+        for (let i = 0; i < roles.length; ++i) {
+            options.push({
+                roleId: String(roles[i].roleId || roles[i].id || ""),
+                label: String(roles[i].label || ""),
+                description: String(roles[i].description || ""),
+                builtIn: roles[i].builtIn === true,
+                missing: false
+            })
+        }
+        return options
+    }
+
+    function roleIndex(options, roleId) {
+        for (let i = 0; i < options.length; ++i) {
+            if (String(options[i].roleId) === String(roleId))
+                return i
+        }
+        return -1
     }
 
     function saveSelectedUser() {
         if (root.selectedUserId === "")
             return
-        if (!AuthManager.updateUser(root.selectedUserId, displayNameField.text,
-                                    roleBox.currentValue, activeCheck.checked)) {
+        if (!AuthManager.updateUserWithRole(root.selectedUserId, displayNameField.text,
+                                            roleBox.currentValue, activeCheck.checked)) {
             root.statusText = AuthManager.lastError
             return
         }
@@ -142,8 +203,9 @@ Item {
     }
 
     function createNewUser() {
-        if (!AuthManager.createUser(newUsernameField.text, newDisplayNameField.text,
-                                    newRoleBox.currentValue, newPasswordField.text)) {
+        if (!AuthManager.createUserWithRole(newUsernameField.text, newDisplayNameField.text,
+                                            newRoleBox.currentValue,
+                                            newPasswordField.text)) {
             root.createUserError = AuthManager.lastError
             return
         }
@@ -174,115 +236,112 @@ Item {
         }
     }
 
-    Rectangle {
+    ColumnLayout {
         anchors.fill: parent
-        color: Theme.canvas
+        anchors.margins: 20
+        spacing: 14
 
-        ColumnLayout {
-            anchors.fill: parent
-            spacing: 0
+        FluentPageHeader {
+            title: Language.text("用户与审计")
+            section: Language.text("系统")
+            subtitle: Language.text("管理账号、角色权限与安全审计")
+            iconName: "users"
+
+            ActionButton {
+                label: Language.text("角色管理")
+                iconName: "permissions"
+                visible: root.canManageRoles
+                onClicked: roleDialog.openDialog()
+            }
+
+            ActionButton {
+                label: Language.text("新增用户")
+                iconName: "plus"
+                visible: root.canManageUsers
+                primary: true
+                onClicked: {
+                    root.createUserError = ""
+                    createUserPopup.open()
+                }
+            }
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
 
             Rectangle {
-                Layout.fillWidth: true
-                Layout.preferredHeight: 50
+                Layout.preferredWidth: tabRow.implicitWidth + 8
+                Layout.preferredHeight: 36
+                radius: Theme.controlRadius
                 color: Theme.surface
+                border.width: 1
+                border.color: Theme.border
 
-                RowLayout {
-                    anchors.fill: parent
-                    anchors.leftMargin: 16
-                    anchors.rightMargin: 16
-                    spacing: 10
+                Row {
+                    id: tabRow
+                    anchors.centerIn: parent
+                    spacing: 2
 
-                    Label {
-                        text: Language.text("用户与审计")
-                        color: Theme.textPrimary
-                        font.pixelSize: 14
-                        font.weight: Font.DemiBold
+                    FluentTabButton {
+                        implicitHeight: 30
+                        text: Language.text("账号")
+                        checked: root.tabIndex === 0
+                        onClicked: root.tabIndex = 0
                     }
-                    Label {
-                        text: Language.text(AuthManager.currentDisplayName) + " · "
-                              + Language.text(AuthManager.roleLabel(AuthManager.currentRole))
-                        color: Theme.accent
-                        font.pixelSize: 10
-                    }
-                    Item { Layout.fillWidth: true }
-                    Label {
-                        Layout.maximumWidth: 480
-                        text: Language.status(root.statusText)
-                        color: Theme.textSecondary
-                        font.pixelSize: 10
-                        elide: Text.ElideRight
-                    }
-                    ActionButton {
-                        label: Language.text("新增用户")
-                        visible: root.canManageUsers
-                        primary: true
+                    FluentTabButton {
+                        implicitHeight: 30
+                        text: Language.text("安全审计")
+                        checked: root.tabIndex === 1
                         onClicked: {
-                            root.createUserError = ""
-                            createUserPopup.open()
+                            root.tabIndex = 1
+                            root.refreshAudit()
                         }
                     }
                 }
             }
+            Item { Layout.fillWidth: true }
+        }
 
-            TabBar {
-                id: pageTabs
-                Layout.fillWidth: true
-                Layout.preferredHeight: 38
-                spacing: 2
-                currentIndex: root.tabIndex
-                onCurrentIndexChanged: {
-                    root.tabIndex = currentIndex
-                    if (currentIndex === 1)
-                        root.refreshAudit()
-                }
+        Item {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            visible: root.tabIndex === 0
 
-                background: Rectangle {
-                    color: Theme.header
+            RowLayout {
+                anchors.fill: parent
+                spacing: 14
 
-                    Rectangle {
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.bottom: parent.bottom
-                        height: 1
-                        color: Theme.border
-                    }
-                }
+                Rectangle {
+                    Layout.preferredWidth: 300
+                    Layout.fillHeight: true
+                    radius: Theme.cardRadius
+                    color: Theme.panel
+                    border.width: 1
+                    border.color: Theme.border
 
-                FluentTabButton { text: Language.text("账号") }
-                FluentTabButton { text: Language.text("安全审计") }
-            }
+                    ColumnLayout {
+                        anchors.fill: parent
+                        anchors.margins: 14
+                        spacing: 10
 
-            Rectangle {
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                color: Theme.header
-                visible: root.tabIndex === 0
-
-                RowLayout {
-                    anchors.fill: parent
-                    anchors.margins: 14
-                    spacing: 12
-
-                    Rectangle {
-                        Layout.preferredWidth: 310
-                        Layout.fillHeight: true
-                        radius: Theme.radiusLarge
-                        color: Theme.panel
-                        border.width: 1
-                        border.color: Theme.border
+                        FluentPanelHeader {
+                            title: Language.text("账号")
+                            meta: String(userModel.count)
+                        }
 
                         ListView {
                             id: userList
-                            anchors.fill: parent
-                            anchors.margins: 6
+                            Layout.fillWidth: true
+                            Layout.fillHeight: visible
+                            visible: userModel.count > 0
                             clip: true
                             model: userModel
-                            spacing: 4
+                            spacing: 2
+                            ScrollBar.vertical: FluentScrollBar { }
 
-                            delegate: Rectangle {
+                            delegate: FluentListItem {
                                 id: userRow
-                                required property int index
                                 required property string userId
                                 required property string username
                                 required property string displayName
@@ -291,242 +350,256 @@ Item {
                                 required property bool isCurrent
 
                                 width: ListView.view.width
-                                height: 56
-                                radius: 4
-                                color: userList.currentIndex === index ? Theme.surfaceRaised
-                                       : userRowMouse.containsMouse ? Theme.surfaceAlt : "transparent"
-
-                                ColumnLayout {
-                                    anchors.fill: parent
-                                    anchors.leftMargin: 10
-                                    anchors.rightMargin: 10
-                                    spacing: 2
-                                    Label {
-                                        Layout.fillWidth: true
-                                        text: userRow.displayName + (userRow.isCurrent ? Language.text("  · 当前") : "")
-                                        color: Theme.textPrimary
-                                        font.pixelSize: 12
-                                        font.weight: Font.DemiBold
-                                        elide: Text.ElideRight
-                                    }
-                                    RowLayout {
-                                        spacing: 8
-                                        Label {
-                                            text: userRow.username
-                                            color: Theme.textMuted
-                                            font.pixelSize: 10
-                                        }
-                                        Label {
-                                            text: userRow.roleLabel
-                                            color: Theme.accent
-                                            font.pixelSize: 9
-                                        }
-                                        Label {
-                                            text: userRow.active ? Language.text("启用") : Language.text("停用")
-                                            color: userRow.active ? Theme.success : Theme.danger
-                                            font.pixelSize: 9
-                                        }
-                                    }
-                                }
-                                MouseArea {
-                                    id: userRowMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: root.selectUser(userRow.userId)
+                                title: userRow.displayName
+                                subtitle: userRow.username + " · "
+                                          + Language.text(userRow.roleLabel)
+                                tagText: userRow.isCurrent ? Language.text("当前")
+                                                           : !userRow.active ? Language.text("停用") : ""
+                                tagTone: userRow.isCurrent ? "accent"
+                                                         : !userRow.active ? "danger" : "neutral"
+                                markStatus: userRow.active ? "ok" : "stop"
+                                selected: root.selectedUserId === userRow.userId
+                                tooltipText: userRow.username + " · "
+                                             + Language.text(userRow.roleLabel) + " · "
+                                             + (userRow.active ? Language.text("启用") : Language.text("停用"))
+                                onActivated: {
+                                    root.statusText = ""
+                                    root.selectUser(userRow.userId)
                                 }
                             }
                         }
 
-                        Column {
-                            anchors.centerIn: parent
-                            spacing: 6
+                        FluentEmptyState {
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            Layout.alignment: Qt.AlignHCenter | Qt.AlignVCenter
                             visible: userList.count === 0
-
-                            FluentIcon {
-                                name: "users"
-                                color: Theme.textMuted
-                                width: 22
-                                height: 22
-                                anchors.horizontalCenter: parent.horizontalCenter
-                            }
-                            Label {
-                                text: Language.text("暂无账号")
-                                color: Theme.textMuted
-                                font.pixelSize: 11
-                                anchors.horizontalCenter: parent.horizontalCenter
-                            }
-                            Label {
-                                text: Language.text("点右上角「新增用户」创建")
-                                color: Theme.textMuted
-                                font.pixelSize: 9
-                                anchors.horizontalCenter: parent.horizontalCenter
-                            }
+                            iconName: "users"
+                            title: Language.text("暂无账号")
+                            description: root.canManageUsers
+                                         ? Language.text("为不同角色创建账号并分配权限")
+                                         : Language.text("当前账号没有管理用户的权限")
                         }
                     }
+                }
 
-                    Rectangle {
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        radius: Theme.radiusLarge
-                        color: Theme.panel
-                        border.width: 1
-                        border.color: Theme.border
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    radius: Theme.cardRadius
+                    color: Theme.panel
+                    border.width: 1
+                    border.color: Theme.border
 
-                        ColumnLayout {
-                            anchors.fill: parent
-                            anchors.margins: 18
-                            spacing: 10
-                            visible: root.selectedUserId !== ""
+                    ColumnLayout {
+                        anchors.fill: parent
+                        anchors.margins: 16
+                        spacing: 8
 
-                            Label {
-                                text: Language.text("账号资料")
-                                color: Theme.textPrimary
-                                font.pixelSize: 14
-                                font.weight: Font.DemiBold
-                            }
-                            Label {
-                                id: currentUserHint
-                                text: root.selectedIsCurrent
-                                      ? Language.text("当前登录账号")
-                                      : Language.text("账号：") + root.selectedUsername
-                                color: Theme.accent
-                                font.pixelSize: 10
-                            }
-
-                            Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
-
-                            Label { text: Language.text("显示名称"); color: Theme.textSecondary; font.pixelSize: 10 }
-                            PanelField { id: displayNameField; placeholderText: Language.text("操作员姓名或岗位名称") }
-
-                            Label { text: Language.text("角色"); color: Theme.textSecondary; font.pixelSize: 10 }
-                            FluentComboBox {
-                                id: roleBox
-                                Layout.fillWidth: true
-                                Layout.preferredHeight: 36
-                                model: AuthManager.roles()
-                                textRole: "label"
-                                valueRole: "value"
-                                displayText: currentIndex >= 0 ? Language.text(currentText) : ""
-                                textFormatter: function(value) { return Language.text(value) }
-                            }
-
-                            FluentCheckBox {
-                                id: activeCheck
-                                text: Language.text("允许登录")
-                                checked: true
-                            }
-
-                            RowLayout {
-                                spacing: 8
-                                ActionButton {
-                                    label: Language.text("保存资料")
-                                    visible: root.canManageUsers
-                                    primary: true
-                                    onClicked: root.saveSelectedUser()
-                                }
-                            }
-
-                            Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
-
-                            Label { text: Language.text("重置临时密码"); color: Theme.textSecondary; font.pixelSize: 10 }
-                            RowLayout {
-                                Layout.fillWidth: true
-                                spacing: 8
-                                PanelField {
-                                    id: resetPasswordField
-                                    Layout.fillWidth: true
-                                    placeholderText: Language.text("至少 8 个字符")
-                                    echoMode: TextInput.Password
-                                }
-                                ActionButton {
-                                    label: Language.text("重置")
-                                    visible: root.canManageUsers
-                                    onClicked: root.resetSelectedPassword()
-                                }
-                            }
-                            Label {
-                                Layout.fillWidth: true
-                                text: Language.text("重置后的账号会在下次登录时被要求修改密码。")
-                                color: Theme.textMuted
-                                font.pixelSize: 9
-                                wrapMode: Text.Wrap
-                            }
-                            Item { Layout.fillHeight: true }
+                        FluentEmptyState {
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            visible: root.selectedUserId === ""
+                            iconName: "users"
+                            title: userModel.count === 0
+                                   ? Language.text("账号资料")
+                                   : Language.text("未选择账号")
+                            description: userModel.count === 0
+                                         ? Language.text("创建账号后在此编辑资料与权限")
+                                         : Language.text("从左侧列表选择账号以编辑资料")
                         }
 
-                        Column {
-                            anchors.centerIn: parent
-                            spacing: 6
-                            visible: root.selectedUserId === ""
+                        ScrollView {
+                            id: userDetailScroll
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            visible: root.selectedUserId !== ""
+                            clip: true
+                            contentWidth: availableWidth
+                            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                            ScrollBar.vertical: FluentScrollBar { }
 
-                            FluentIcon {
-                                name: "edit"
-                                color: Theme.textMuted
-                                width: 22
-                                height: 22
-                                anchors.horizontalCenter: parent.horizontalCenter
+                            ColumnLayout {
+                                x: Math.max(0, (userDetailScroll.availableWidth - width) / 2)
+                                width: Math.min(560, Math.max(0, userDetailScroll.availableWidth - 6))
+                                spacing: 16
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 10
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 2
+
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: displayNameField.text !== ""
+                                                  ? displayNameField.text : root.selectedUsername
+                                            color: Theme.textPrimary
+                                            font.family: Theme.fontFamily
+                                            font.pixelSize: Theme.fontTitle
+                                            font.weight: Font.DemiBold
+                                            elide: Text.ElideRight
+                                        }
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: Language.text("账号：") + root.selectedUsername
+                                            color: Theme.accentBright
+                                            font.family: Theme.fontFamilyMono
+                                            font.pixelSize: Theme.fontCaption
+                                        }
+                                    }
+                                }
+
+                                FluentDetailSection {
+                                    title: Language.text("账号资料")
+                                    contentSpacing: 10
+
+                                    FieldLabel { text: Language.text("显示名称") }
+                                    PanelField {
+                                        id: displayNameField
+                                        Layout.fillWidth: false
+                                        Layout.preferredWidth: Theme.fieldWideWidth
+                                        placeholderText: Language.text("操作员姓名或岗位名称")
+                                    }
+
+                                    FieldLabel { text: Language.text("角色") }
+                                    FluentComboBox {
+                                        id: roleBox
+                                        objectName: "userRoleComboBox"
+                                        Layout.fillWidth: false
+                                        Layout.preferredWidth: 240
+                                        Layout.preferredHeight: 38
+                                        font.pixelSize: Theme.fontBodyLarge
+                                        model: root.detailRoleOptions
+                                        textRole: "label"
+                                        valueRole: "roleId"
+                                        displayText: currentIndex >= 0 ? Language.text(currentText) : ""
+                                        textFormatter: function(value) { return Language.text(value) }
+                                    }
+                                    Label {
+                                        Layout.fillWidth: true
+                                        visible: root.selectedRoleMissing
+                                        text: Language.text("该账号的角色已缺失，请重新分配有效角色")
+                                        color: Theme.warning
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: Theme.fontCaption
+                                        wrapMode: Text.Wrap
+                                    }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 10
+
+                                        FluentCheckBox {
+                                            id: activeCheck
+                                            text: Language.text("允许登录")
+                                            checked: true
+                                        }
+                                        Item { Layout.fillWidth: true }
+                                    }
+                                }
+
+                                FluentDetailSection {
+                                    title: Language.text("重置临时密码")
+                                    contentSpacing: 10
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: Language.text("重置后的账号会在下次登录时被要求修改密码。")
+                                        color: Theme.textMuted
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: Theme.fontCaption
+                                        wrapMode: Text.Wrap
+                                    }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 10
+                                        PanelField {
+                                            id: resetPasswordField
+                                            Layout.fillWidth: false
+                                            Layout.preferredWidth: 280
+                                            placeholderText: Language.text("至少 8 个字符")
+                                            echoMode: TextInput.Password
+                                        }
+                                        ActionButton {
+                                            label: Language.text("重置")
+                                            visible: root.canManageUsers
+                                            onClicked: root.resetSelectedPassword()
+                                        }
+                                        Item { Layout.fillWidth: true }
+                                    }
+                                }
                             }
-                            Label {
-                                text: Language.text("未选择账号")
-                                color: Theme.textMuted
-                                font.pixelSize: 11
-                                anchors.horizontalCenter: parent.horizontalCenter
-                            }
-                            Label {
-                                text: Language.text("从左侧列表选择账号以编辑资料")
-                                color: Theme.textMuted
-                                font.pixelSize: 9
-                                anchors.horizontalCenter: parent.horizontalCenter
+                        }
+
+                        FluentFormFooter {
+                            visible: root.selectedUserId !== ""
+                            Layout.fillWidth: false
+                            Layout.alignment: Qt.AlignHCenter
+                            Layout.preferredWidth: Math.min(560, parent.width)
+                            statusText: root.statusText !== ""
+                                        ? Language.status(root.statusText)
+                                        : ""
+                            statusTone: root.statusTone
+
+                            ActionButton {
+                                label: Language.text("保存资料")
+                                iconName: "save"
+                                visible: root.canManageUsers
+                                primary: true
+                                onClicked: root.saveSelectedUser()
                             }
                         }
                     }
                 }
             }
+        }
 
-            Rectangle {
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                color: Theme.header
-                visible: root.tabIndex === 1
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            visible: root.tabIndex === 1
+            radius: Theme.cardRadius
+            color: Theme.panel
+            border.width: 1
+            border.color: Theme.border
 
-                ColumnLayout {
-                    anchors.fill: parent
-                    anchors.margins: 14
-                    spacing: 8
+            ColumnLayout {
+                anchors.fill: parent
+                anchors.margins: 14
+                spacing: 10
 
-                    RowLayout {
-                        Layout.fillWidth: true
-                        Label {
-                            text: Language.text("最近 250 条安全操作")
-                            color: Theme.textPrimary
-                            font.pixelSize: 13
-                            font.weight: Font.DemiBold
+                        FluentPanelHeader {
+                            title: Language.text("最近 250 条安全操作")
+                            meta: String(auditModel.count)
+
+                            FluentButton {
+                                compact: true
+                                label: Language.text("刷新")
+                                iconName: "refresh"
+                                onClicked: root.refreshAudit()
+                            }
+                            FluentButton {
+                                compact: true
+                                label: Language.text("导出审计")
+                                iconName: "export"
+                                visible: root.canReadAudit
+                                onClicked: auditExportDialog.open()
+                            }
                         }
-                        Item { Layout.fillWidth: true }
-                        ActionButton { label: Language.text("刷新"); onClicked: root.refreshAudit() }
-                        ActionButton {
-                            label: Language.text("导出审计")
-                            visible: root.canReadAudit
-                            onClicked: auditExportDialog.open()
-                        }
-                    }
-
-                    Rectangle {
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        radius: Theme.radiusLarge
-                        color: Theme.panel
-                        border.width: 1
-                        border.color: Theme.border
 
                         ListView {
                             id: auditList
-                            anchors.fill: parent
-                            anchors.margins: 6
+                            Layout.fillWidth: true
+                            Layout.fillHeight: visible
+                            visible: auditModel.count > 0
                             clip: true
                             model: auditModel
-                            spacing: 3
+                            spacing: 2
+                            ScrollBar.vertical: FluentScrollBar { }
 
                             delegate: Rectangle {
                                 id: auditRow
@@ -539,47 +612,50 @@ Item {
                                 required property string capability
 
                                 width: ListView.view.width
-                                height: auditColumn.implicitHeight + 14
-                                radius: 4
-                                color: result === "denied" ? Theme.dangerSoft : Theme.surface
+                                height: auditColumn.implicitHeight + 18
+                                radius: Theme.controlRadius
+                                color: result === "denied" ? Theme.dangerSoft : "transparent"
 
                                 ColumnLayout {
                                     id: auditColumn
                                     anchors.left: parent.left
                                     anchors.right: parent.right
                                     anchors.verticalCenter: parent.verticalCenter
-                                    anchors.leftMargin: 10
+                                    anchors.leftMargin: 12
                                     anchors.rightMargin: 10
-                                    spacing: 2
+                                    spacing: 3
 
                                     RowLayout {
                                         Layout.fillWidth: true
+                                        spacing: 8
+
                                         Label {
                                             text: auditRow.timestamp.replace("T", " ").substring(0, 19)
                                             color: Theme.textMuted
-                                            font.pixelSize: 9
+                                            font.family: Theme.fontFamilyMono
+                                            font.pixelSize: Theme.fontCaption
                                         }
                                         Label {
                                             text: auditRow.displayName === "" ? auditRow.username : auditRow.displayName
                                             color: Theme.textSecondary
-                                            font.pixelSize: 10
+                                            font.family: Theme.fontFamily
+                                            font.pixelSize: Theme.fontCaption
                                             font.weight: Font.DemiBold
                                         }
-                                        Label {
+                                        FluentTag {
                                             text: Language.auditText(auditRow.action)
-                                            color: Theme.accent
-                                            font.pixelSize: 10
+                                            tone: "accent"
                                         }
-                                        Label {
+                                        FluentTag {
                                             text: Language.auditText(auditRow.result)
-                                            color: auditRow.result === "denied" ? Theme.danger : Theme.success
-                                            font.pixelSize: 9
+                                            tone: auditRow.result === "denied" ? "danger" : "success"
                                         }
                                         Item { Layout.fillWidth: true }
                                         Label {
                                             text: auditRow.capability
                                             color: Theme.textMuted
-                                            font.pixelSize: 9
+                                            font.family: Theme.fontFamilyMono
+                                            font.pixelSize: Theme.fontMicro
                                         }
                                     }
                                     Label {
@@ -587,33 +663,21 @@ Item {
                                         visible: auditRow.details !== ""
                                         text: Language.text(auditRow.details)
                                         color: Theme.textMuted
-                                        font.pixelSize: 9
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: Theme.fontCaption
                                         elide: Text.ElideRight
                                     }
                                 }
                             }
                         }
 
-                        Column {
-                            anchors.centerIn: parent
-                            spacing: 6
-                            visible: auditList.count === 0
-
-                            FluentIcon {
-                                name: "table"
-                                color: Theme.textMuted
-                                width: 22
-                                height: 22
-                                anchors.horizontalCenter: parent.horizontalCenter
-                            }
-                            Label {
-                                text: Language.text("暂无审计记录")
-                                color: Theme.textMuted
-                                font.pixelSize: 11
-                                anchors.horizontalCenter: parent.horizontalCenter
-                            }
-                        }
-                    }
+                FluentEmptyState {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    Layout.alignment: Qt.AlignHCenter | Qt.AlignVCenter
+                    visible: auditList.count === 0
+                    iconName: "table"
+                    title: Language.text("暂无审计记录")
                 }
             }
         }
@@ -631,56 +695,81 @@ Item {
     Popup {
         id: createUserPopup
 
-        enter: Transition {
-            NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Theme.durationFast
-                              easing.type: Easing.OutCubic }
+        // 统一浮层过渡：淡入 + 上浮 + 轻微放大
+        FluentPopupTransition {
+            id: popupTransition
+            target: createUserPopup
+            riseDistance: 12
         }
-        exit: Transition {
-            NumberAnimation { property: "opacity"; from: 1; to: 0; duration: Theme.durationFast
-                              easing.type: Easing.InCubic }
-        }
+        enter: popupTransition.enterTransition
+        exit: popupTransition.exitTransition
         anchors.centerIn: Overlay.overlay
-        width: 410
+        width: 400
         modal: true
         closePolicy: Popup.CloseOnEscape
-        padding: 18
+        padding: 20
 
         contentItem: ColumnLayout {
-            spacing: 10
-            Label {
-                text: Language.text("新增用户")
-                color: Theme.textPrimary
-                font.pixelSize: 15
-                font.weight: Font.DemiBold
+            spacing: 12
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+
+                Label {
+                    Layout.fillWidth: true
+                    text: Language.text("新增用户")
+                    color: Theme.textPrimary
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontTitle
+                    font.weight: Font.DemiBold
+                }
             }
-            Label { text: Language.text("用户名"); color: Theme.textSecondary; font.pixelSize: 10 }
-            PanelField { id: newUsernameField; placeholderText: Language.text("登录用户名") }
-            Label { text: Language.text("显示名称"); color: Theme.textSecondary; font.pixelSize: 10 }
-            PanelField { id: newDisplayNameField; placeholderText: Language.text("姓名或岗位") }
-            Label { text: Language.text("角色"); color: Theme.textSecondary; font.pixelSize: 10 }
+            FieldLabel { text: Language.text("用户名") }
+            PanelField {
+                id: newUsernameField
+                Layout.fillWidth: false
+                Layout.preferredWidth: Theme.fieldWideWidth
+                placeholderText: Language.text("登录用户名")
+            }
+            FieldLabel { text: Language.text("显示名称") }
+            PanelField {
+                id: newDisplayNameField
+                Layout.fillWidth: false
+                Layout.preferredWidth: Theme.fieldWideWidth
+                placeholderText: Language.text("姓名或岗位")
+            }
+            FieldLabel { text: Language.text("角色") }
             FluentComboBox {
                 id: newRoleBox
-                Layout.fillWidth: true
-                Layout.preferredHeight: 36
-                model: AuthManager.roles()
+                objectName: "newUserRoleComboBox"
+                Layout.fillWidth: false
+                Layout.preferredWidth: 240
+                Layout.preferredHeight: 38
+                font.pixelSize: Theme.fontBodyLarge
+                model: root.createRoleOptions
                 textRole: "label"
-                valueRole: "value"
+                valueRole: "roleId"
                 currentIndex: 0
                 displayText: currentIndex >= 0 ? Language.text(currentText) : ""
                 textFormatter: function(value) { return Language.text(value) }
             }
-            Label { text: Language.text("临时密码"); color: Theme.textSecondary; font.pixelSize: 10 }
+            FieldLabel { text: Language.text("临时密码") }
             PanelField {
                 id: newPasswordField
+                Layout.fillWidth: false
+                Layout.preferredWidth: Theme.fieldWideWidth
                 placeholderText: Language.text("至少 8 个字符")
                 echoMode: TextInput.Password
             }
             Label {
                 id: newUserMessage
                 Layout.fillWidth: true
+                visible: root.createUserError !== ""
                 text: Language.status(root.createUserError)
                 color: Theme.danger
-                font.pixelSize: 10
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontCaption
                 wrapMode: Text.Wrap
             }
             RowLayout {
@@ -697,14 +786,25 @@ Item {
         }
         background: Rectangle {
             color: Theme.panel
-            radius: Theme.radiusLarge
+            radius: Theme.dialogRadius
             border.color: Theme.borderStrong
+            border.width: 1
+            // Fluent elevation：模态弹窗用 overlay 级投影，与背景分层
+            FluentElevation {
+                level: "overlay"
+                target: createUserPopup
+            }
         }
     }
 
     Connections {
         target: AuthManager
         function onUsersChanged() { root.refreshUsers() }
+        function onRolesChanged() { root.refreshUsers() }
+    }
+
+    RoleManagementDialog {
+        id: roleDialog
     }
 
     Component.onCompleted: refreshUsers()

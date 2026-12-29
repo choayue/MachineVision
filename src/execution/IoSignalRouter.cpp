@@ -24,7 +24,7 @@ void IoSignalRouter::setConnectionManager(QObject *manager)
 {
     if (m_connectionManager == manager)
         return;
-    unwatchConnections();
+    unwatchConnections({});
     m_connectionManager = manager;
     emit connectionManagerChanged();
 }
@@ -54,6 +54,14 @@ void IoSignalRouter::setPollIntervalMs(int intervalMs)
     if (m_pollTimer->isActive())
         m_pollTimer->start(m_pollIntervalMs);
     emit pollIntervalMsChanged();
+}
+
+void IoSignalRouter::setDelegateRuntimeControl(bool enabled)
+{
+    if (m_delegateRuntimeControl == enabled)
+        return;
+    m_delegateRuntimeControl = enabled;
+    emit delegateRuntimeControlChanged();
 }
 
 QObject *IoSignalRouter::executionController() const
@@ -199,7 +207,7 @@ void IoSignalRouter::watchConnection(QObject *connection, const QString &name)
 void IoSignalRouter::unwatchConnections(const QStringList &activeNames)
 {
     for (auto it = m_watchedConnections.begin(); it != m_watchedConnections.end();) {
-        const bool active = activeNames.isEmpty() || activeNames.contains(it.value());
+        const bool active = activeNames.contains(it.value());
         if (active) {
             ++it;
             continue;
@@ -273,7 +281,8 @@ void IoSignalRouter::resetTriggeredInputs(const QString &connection, int address
 {
     for (const Binding &binding : std::as_const(m_bindings)) {
         if (!binding.autoReset || binding.connection != connection
-                || binding.address != address)
+                || binding.address != address
+                || binding.region != QLatin1String("holding"))
             continue;
         // 只对“刚刚由无效变有效”的输入做复位，避免每个轮询周期重复写
         if (!m_lastActive.value(binding.id))
@@ -291,17 +300,23 @@ void IoSignalRouter::resetTriggeredInputs(const QString &connection, int address
                                                Q_ARG(QString, connection))
                 || !conn || !conn->property("connected").toBool())
             continue;
-        if (conn->metaObject()->indexOfMethod("writeRegisters(int,QVariantList)") < 0)
-            continue;
-        QMetaObject::invokeMethod(conn, "writeRegisters", Q_ARG(int, address),
-                                  Q_ARG(QVariantList, QVariantList{resetValue}));
-        // 已经主动把输入复位：立即重新武装该输入，避免操作员在下一个轮询
-        // 周期前再次按下时被当成“没有松开”而丢边沿。
-        m_lastActive[binding.id] = false;
-        if (m_inputStates.value(binding.id).toBool() != false) {
-            m_inputStates.insert(binding.id, false);
-            scheduleInputStatesChanged();
+        // 在 registersRead 回调里绝不能用同步写等待应答：嵌套事件循环会让
+        // QModbus 读/写请求重入并超时，阻塞轮询与状态栏更新。优先使用异步的
+        // 单寄存器写，旧连接对象则排队调用批量写。
+        if (conn->metaObject()->indexOfMethod("writeHoldingRegister(int,int)") >= 0) {
+            QMetaObject::invokeMethod(conn, "writeHoldingRegister",
+                                      Qt::QueuedConnection,
+                                      Q_ARG(int, address), Q_ARG(int, resetValue));
+        } else if (conn->metaObject()->indexOfMethod(
+                           "writeRegisters(int,QVariantList)") >= 0) {
+            QMetaObject::invokeMethod(conn, "writeRegisters",
+                                      Qt::QueuedConnection,
+                                      Q_ARG(int, address),
+                                      Q_ARG(QVariantList, QVariantList{resetValue}));
         }
+        // 不在此处手动 re-arm：下一轮轮询读到已复位的位会由 processBinding 自然
+        // 产生下降沿再武装；写失败时位仍有效，保持 m_lastActive=true 避免把仍有效
+        // 的物理位当成新上升沿而重复触发（如二次 start）。
     }
 }
 
@@ -413,25 +428,55 @@ void IoSignalRouter::processBinding(const Binding &binding, bool rawActive)
     if (m_polling && m_pollTimer->interval() != m_pollIntervalMs)
         m_pollTimer->start(m_pollIntervalMs);
 
+    const bool activeEdge = active && !wasActive;
+    const ExecutionController::Mode controllerMode = m_controller
+            ? m_controller->mode() : ExecutionController::Stopped;
+    // 暂停中的启动输入表示“继续当前流程”，不能同时当作启动事件投递；
+    // 否则状态机会把未结算的当前工件误判为重复启动并产生告警，锁住恢复。
+    const bool resumePress = activeEdge && m_controller
+            && binding.semantic == QStringLiteral("start")
+            && (controllerMode == ExecutionController::Pausing
+                || controllerMode == ExecutionController::Paused
+                || controllerMode == ExecutionController::Resuming);
+
     emit inputChanged(binding.id, active);
     emit semanticTriggered(binding.id, binding.semantic, active);
-    if (!binding.eventName.isEmpty())
+    if (!binding.eventName.isEmpty() && !resumePress)
         emit stateEventTriggered(binding.id, binding.eventName, active);
     if (!m_controller)
         return;
 
     if (binding.semantic == QStringLiteral("start")) {
-        if (active && !wasActive)
-            m_controller->start();
+        if (activeEdge) {
+            if (controllerMode == ExecutionController::Pausing
+                    || controllerMode == ExecutionController::Paused) {
+                // 操作员停止是可恢复暂停；同一个启动输入再次按下应继续当前状态。
+                m_controller->requestResume();
+            } else {
+                m_controller->start();
+            }
+        }
     } else if (binding.semantic == QStringLiteral("pause")) {
-        if (active && !wasActive)
-            m_controller->requestPause(binding.name);
+        if (active && !wasActive) {
+            if (m_delegateRuntimeControl)
+                emit pauseRequested(binding.name);
+            else
+                m_controller->requestPause(binding.name);
+        }
     } else if (binding.semantic == QStringLiteral("resume")) {
-        if (active && !wasActive)
-            m_controller->requestResume();
+        if (active && !wasActive) {
+            if (m_delegateRuntimeControl)
+                emit resumeRequested();
+            else
+                m_controller->requestResume();
+        }
     } else if (binding.semantic == QStringLiteral("stop")) {
-        if (active && !wasActive)
-            m_controller->stop();
+        if (active && !wasActive) {
+            if (m_delegateRuntimeControl)
+                emit stopRequested();
+            else
+                m_controller->stop();
+        }
     } else if (binding.semantic == QStringLiteral("hold")) {
         m_controller->setAutoResumeOnHoldClear(binding.autoResume);
         m_controller->setHoldActive(active);

@@ -2,17 +2,23 @@
 #define SIMULATEDCAMERA_H
 
 // SimulatedCamera - deterministic test-pattern camera.
-// 继承自 AbstractConnection，负责管理相机的连接状态、图像采集和临时文件存储。
-// 用于 QML 前端与相机硬件之间的桥接，提供图像路径属性供界面绑定显示。
+// 提供测试相机契约，不依赖连接管理域的 AbstractConnection。
 
-#include "connections/AbstractConnection.h"
 #include <QImage>
+#include <QObject>
+#include <QString>
+#include <QStringList>
 #include <QVariant>
+#include <QVariantMap>
 
-class SimulatedCamera : public AbstractConnection
+class SimulatedCamera : public QObject
 {
     Q_OBJECT
 
+    Q_PROPERTY(QString name READ name NOTIFY nameChanged)
+    Q_PROPERTY(bool connected READ connected NOTIFY connectedChanged)
+    Q_PROPERTY(QString statusText READ statusText NOTIFY statusTextChanged)
+    Q_PROPERTY(QString connectionType READ connectionType CONSTANT)
     // width: 相机采集图像的宽度（像素）
     Q_PROPERTY(int width READ width NOTIFY dimensionsChanged)
     // height: 相机采集图像的高度（像素）
@@ -24,6 +30,9 @@ public:
     // 构造函数，初始化相机连接对象，默认状态为未连接
     explicit SimulatedCamera(QObject *parent = nullptr);
 
+    Q_INVOKABLE QString name() const;
+    void setName(const QString &name);
+
     // 返回相机图像宽度
     int width() const;
     // 返回相机图像高度
@@ -32,26 +41,40 @@ public:
     QString imagePath() const;
 
     // 返回连接状态（已连接/未连接）
-    bool connected() const override;
+    bool connected() const;
     // 返回当前连接状态的文本描述
-    QString statusText() const override;
+    QString statusText() const;
     // 返回连接类型标识字符串
-    QString connectionType() const override;
+    QString connectionType() const;
     // 建立相机连接
-    void connect() override;
+    Q_INVOKABLE void connect();
     // 断开相机连接
-    void disconnect() override;
+    Q_INVOKABLE void disconnect();
 
     // 执行一次图像采集，返回包含采集结果的 QVariant
     Q_INVOKABLE QVariant capture();
+    Q_INVOKABLE QVariant grabFrame();
     // 应用创建时配置，不要求相机已经连接
     void setConfig(const QVariantMap &config);
     // 返回当前曝光、增益、ROI 等参数
     Q_INVOKABLE QVariantMap parameterValues() const;
+    Q_INVOKABLE QVariantMap parameterSchema() const;
     // 合并并应用一组参数，返回 { ok, error, values }
     Q_INVOKABLE QVariantMap applyParameters(const QVariantMap &parameters);
 
+    Q_INVOKABLE void setApplyDelayMs(int delayMs);
+    Q_INVOKABLE void setApplyResponseFilter(const QStringList &keys);
+    Q_INVOKABLE void setRuntimeParameter(const QString &key, const QVariant &value);
+    Q_INVOKABLE void setParameterSchemaOverride(const QVariantMap &schema);
+    Q_INVOKABLE void clearParameterSchemaOverride();
+    Q_INVOKABLE void setParameterSchemaOverrideOnNextApply(
+        const QVariantMap &schema);
+    void setParameterSchemaEnabled(bool enabled);
+
 signals:
+    void nameChanged();
+    void connectedChanged();
+    void statusTextChanged();
     // 当采集图像路径发生变化时发出此信号
     void imagePathChanged();
     void dimensionsChanged();
@@ -65,6 +88,7 @@ private:
     // 设置当前连接状态的文本描述
     void setStatusText(const QString &text);
 
+    QString m_name;
     int m_width{320};
     int m_height{240};
     int m_offsetX{0};
@@ -76,6 +100,14 @@ private:
     int m_captureDelayMs{0};
     QString m_pixelFormat{QStringLiteral("RGB8")};
     QString m_triggerSource;
+    QVariantMap m_extraParameters;
+    QStringList m_applyResponseFilter;
+    int m_applyDelayMs{0};
+    bool m_parameterSchemaEnabled{true};
+    QVariantMap m_parameterSchemaOverride;
+    bool m_hasParameterSchemaOverride{false};
+    QVariantMap m_nextApplySchemaOverride;
+    bool m_hasNextApplySchemaOverride{false};
     bool m_connected{false};
     QString m_statusText{QStringLiteral("未连接")};
     QString m_imagePath;

@@ -1,6 +1,6 @@
 // Offscreen QML screenshot tool.
 //
-//   uiShot <qml-file> <out.png> [<width>x<height>] [--light]
+//   uiShot <qml-file> <out.png> [<width>x<height>] [--light] [--english]
 //
 // Loads a QML file (window or item) with the project's generated QML modules on
 // the import path, renders it with the software backend, and writes a PNG. Item
@@ -23,6 +23,8 @@
 #include <QUrl>
 #include <QDebug>
 
+#include "cameras/CameraPreviewImageProvider.h"
+
 namespace {
 
 struct Options {
@@ -31,6 +33,7 @@ struct Options {
     int width = 1280;
     int height = 800;
     bool light = false;
+    bool english = false;
 };
 
 bool parseOptions(const QStringList &arguments, Options *options)
@@ -46,6 +49,10 @@ bool parseOptions(const QStringList &arguments, Options *options)
         const QString value = rest.at(i);
         if (value == QLatin1String("--light")) {
             options->light = true;
+            continue;
+        }
+        if (value == QLatin1String("--english")) {
+            options->english = true;
             continue;
         }
         const QStringList parts = value.split(QLatin1Char('x'));
@@ -68,7 +75,9 @@ bool parseOptions(const QStringList &arguments, Options *options)
 
 QString writeWrapper(const Options &options)
 {
-    const QString wrapperPath = QDir::tempPath() + QStringLiteral("/uishot-wrapper.qml");
+    const QString wrapperPath = QDir::tempPath()
+            + QStringLiteral("/uishot-wrapper-%1.qml")
+                  .arg(QCoreApplication::applicationPid());
     QFile wrapper(wrapperPath);
     if (!wrapper.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         qCritical() << "Cannot write wrapper:" << wrapper.errorString();
@@ -110,7 +119,7 @@ int main(int argc, char *argv[])
 
     Options options;
     if (!parseOptions(app.arguments(), &options)) {
-        qCritical() << "Usage: uiShot <qml-file> <out.png> [<width>x<height>] [--light]";
+        qCritical() << "Usage: uiShot <qml-file> <out.png> [<width>x<height>] [--light] [--english]";
         return 2;
     }
 
@@ -122,6 +131,18 @@ int main(int argc, char *argv[])
 
     QQmlEngine engine;
     engine.addImportPath(QStringLiteral(MACHINEVISION_BUILD_DIR));
+    engine.addImageProvider(QStringLiteral("camera-preview"),
+                            createSharedCameraPreviewProvider());
+
+    if (options.english) {
+        // Language 是 QML 单例，必须在页面实例化前切换，否则首次 text() 已按
+        // 中文完成绑定。setLanguage 会写用户设置；截图工具要避免污染，
+        // 因此直接写 language 属性，仅影响本次进程。
+        QObject *language = engine.singletonInstance<QObject *>(
+            "com.lcy.language", "Language");
+        if (!language || !language->setProperty("language", QStringLiteral("en")))
+            qWarning().noquote() << "Cannot switch Language singleton to English";
+    }
 
     // A QML file may already be a window (Window/ApplicationWindow). Prefer
     // loading it directly; only item roots need the wrapping window.

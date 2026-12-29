@@ -9,14 +9,14 @@ import QtQuick.Layouts
 Dialog {
     id: root
 
-    enter: Transition {
-        NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Theme.durationFast
-                          easing.type: Easing.OutCubic }
+    // 统一浮层过渡：淡入 + 上浮 + 轻微放大
+    FluentPopupTransition {
+        id: popupTransition
+        target: root
+        riseDistance: 12
     }
-    exit: Transition {
-        NumberAnimation { property: "opacity"; from: 1; to: 0; duration: Theme.durationFast
-                          easing.type: Easing.InCubic }
-    }
+    enter: popupTransition.enterTransition
+    exit: popupTransition.exitTransition
 
     modal: true
     padding: 0
@@ -36,9 +36,10 @@ Dialog {
     property int countZ: 1
     property int settleMs: 150
     property string moveAction: ""
-    property string captureAction: "capture(\"camera1\")"
+    property string captureAction: ""
     property string failurePolicy: "continue"
     property string imagePrefix: "capture"
+    property var cameraNames: []
 
     property string selectedPointId: ""
     property string connectFromId: ""
@@ -79,6 +80,107 @@ Dialog {
         return isNaN(number) ? fallback : number
     }
 
+    function normalizedCameraNames() {
+        var source = cameraNames || []
+        var result = []
+        for (var i = 0; i < source.length; ++i) {
+            var name = String(source[i] === undefined || source[i] === null ? "" : source[i]).trim()
+            if (name !== "" && result.indexOf(name) < 0)
+                result.push(name)
+        }
+        return result
+    }
+
+    function captureCameraName(action) {
+        var text = String(action === undefined || action === null ? "" : action)
+        var match = text.match(/^\s*capture\s*\(\s*["']([^"'\r\n]+)["']\s*\)\s*;?\s*$/)
+        return match ? match[1] : ""
+    }
+
+    function captureActionForCamera(name) {
+        var value = String(name === undefined || name === null ? "" : name).trim()
+        if (value === "")
+            return ""
+        return "capture(\"" + value.replace(/\\/g, "\\\\").replace(/"/g, "\\\"") + "\")"
+    }
+
+    function defaultCaptureAction() {
+        var names = normalizedCameraNames()
+        return names.length > 0 ? captureActionForCamera(names[0]) : ""
+    }
+
+    function captureCameraChoices(action) {
+        var text = String(action === undefined || action === null ? "" : action).trim()
+        var names = normalizedCameraNames()
+        var camera = captureCameraName(text)
+        var custom = text !== "" && camera === ""
+        var result = []
+        if (text === "") {
+            result.push({
+                value: "",
+                label: names.length === 0 ? Language.text("暂无可用相机")
+                                          : Language.text("选择相机"),
+                unavailable: false,
+                custom: false
+            })
+        } else if (custom) {
+            result.push({
+                value: "",
+                label: Language.text("自定义动作（保留）"),
+                unavailable: false,
+                custom: true
+            })
+        } else if (names.indexOf(camera) < 0) {
+            result.push({
+                value: camera,
+                label: Language.text("不可用") + " · " + camera,
+                unavailable: true,
+                custom: false
+            })
+        }
+        for (var i = 0; i < names.length; ++i) {
+            result.push({
+                value: names[i],
+                label: names[i],
+                unavailable: false,
+                custom: false
+            })
+        }
+        return result
+    }
+
+    function captureCameraChoiceIndex(options, action) {
+        var text = String(action === undefined || action === null ? "" : action).trim()
+        var camera = captureCameraName(text)
+        var custom = text !== "" && camera === ""
+        for (var i = 0; i < options.length; ++i) {
+            if (custom && options[i].custom === true)
+                return i
+            if (text === "" && options[i].custom !== true
+                    && String(options[i].value || "") === "")
+                return i
+            if (text !== "" && !custom
+                    && String(options[i].value || "") === camera)
+                return i
+        }
+        return 0
+    }
+
+    function isCaptureCameraUnavailable(action) {
+        var camera = captureCameraName(action)
+        return camera !== "" && normalizedCameraNames().indexOf(camera) < 0
+    }
+
+    function setCaptureCamera(name) {
+        var value = String(name === undefined || name === null ? "" : name).trim()
+        if (value === "" || normalizedCameraNames().indexOf(value) < 0)
+            return false
+        captureAction = captureActionForCamera(value)
+        captureActionField.text = captureAction
+        markDirty(Language.text("拍照相机已关联") + "：" + value)
+        return true
+    }
+
     function totalGeneratedPoints() {
         return Math.max(1, countX) * Math.max(1, countY) * Math.max(1, countZ)
     }
@@ -91,14 +193,21 @@ Dialog {
         return -1
     }
 
-    function appendPoint(requestedId, x, y, z) {
+    function appendPoint(requestedId, x, y, z, exposureTimeUs, gain) {
         var id = requestedId || ("P" + (pointCounter + 1))
         while (pointIndexFor(id) >= 0) {
             pointCounter += 1
             id = "P" + pointCounter
         }
         pointCounter += 1
-        pointModel.append({ pointId: id, px: x, py: y, pz: z })
+        pointModel.append({
+            pointId: id,
+            px: x,
+            py: y,
+            pz: z,
+            exposureTimeUs: Number(exposureTimeUs || 0),
+            gain: Number(gain || 0)
+        })
         return id
     }
 
@@ -108,6 +217,23 @@ Dialog {
         pointModel.setProperty(index, field, value)
         markDirty("点位坐标已修改")
         rebuildProjection()
+    }
+
+    function selectedPointIndex() {
+        return pointIndexFor(selectedPointId)
+    }
+
+    function selectedPointValue(field) {
+        var index = selectedPointIndex()
+        return index >= 0 ? pointModel.get(index)[field] : 0
+    }
+
+    function updateSelectedPointValue(field, value) {
+        var index = selectedPointIndex()
+        if (index < 0 || isNaN(Number(value)))
+            return
+        pointModel.setProperty(index, field, Number(value))
+        markDirty((field === "exposureTimeUs" ? "选中点曝光已修改" : "选中点增益已修改"))
     }
 
     function addPoint() {
@@ -120,8 +246,12 @@ Dialog {
 
     function removeSelectedPoint() {
         var index = pointIndexFor(selectedPointId)
-        if (index < 0 || pointModel.count <= 1)
+        if (index < 0)
             return
+        if (pointModel.count <= 1) {
+            statusText = "至少保留一个点位"
+            return
+        }
         for (var i = linkModel.count - 1; i >= 0; --i) {
             var link = linkModel.get(i)
             if (link.fromId === selectedPointId || link.toId === selectedPointId)
@@ -240,28 +370,32 @@ Dialog {
 
     function rebuildSequence() {
         var result = []
-        if (pointModel.count === 0 || linkModel.count === 0) {
-            sequenceIds = result
+        if (pointModel.count === 0) {
+            sequenceIds = []
             return
         }
 
-        var startId = ""
-        for (var i = 0; i < pointModel.count; ++i) {
-            var id = pointModel.get(i).pointId
-            if (incomingLinkIndex(id) < 0 && outgoingLinkIndex(id) >= 0) {
-                startId = id
-                break
+        var visited = ({})
+        var appendChain = function(startId) {
+            var current = startId
+            while (current !== "" && !visited[current]) {
+                visited[current] = true
+                result.push(current)
+                current = nextPointId(current)
             }
         }
-        if (startId === "" && pointModel.count > 0)
-            startId = pointModel.get(0).pointId
 
-        var visited = ({})
-        var current = startId
-        while (current !== "" && !visited[current]) {
-            visited[current] = true
-            result.push(current)
-            current = nextPointId(current)
+        // 与 StateMachineRunner::orderedPoints 保持一致：先走完整连线链，
+        // 再把未连接点按点位列表顺序补入，确保界面顺序就是实际执行顺序。
+        for (var i = 0; i < pointModel.count; ++i) {
+            var id = pointModel.get(i).pointId
+            if (incomingLinkIndex(id) < 0 && outgoingLinkIndex(id) >= 0)
+                appendChain(id)
+        }
+        for (var j = 0; j < pointModel.count; ++j) {
+            var remainingId = pointModel.get(j).pointId
+            if (!visited[remainingId])
+                appendChain(remainingId)
         }
         sequenceIds = result
     }
@@ -360,6 +494,8 @@ Dialog {
 
     function openWith(config) {
         config = config || {}
+        if (config.cameraNames !== undefined)
+            cameraNames = config.cameraNames || []
         startX = numberOrDefault(config.startX, 0)
         startY = numberOrDefault(config.startY, 0)
         startZ = numberOrDefault(config.startZ, 0)
@@ -371,7 +507,9 @@ Dialog {
         countZ = Math.max(1, integerOrDefault(config.countZ, 1))
         settleMs = Math.max(0, integerOrDefault(config.settleMs, 150))
         moveAction = config.moveAction || config.onMove || ""
-        captureAction = config.captureAction || "capture(\"camera1\")"
+        captureAction = config.captureAction === undefined
+                ? defaultCaptureAction()
+                : String(config.captureAction === null ? "" : config.captureAction)
         failurePolicy = config.failurePolicy || "continue"
         imagePrefix = config.imagePrefix || "capture"
 
@@ -384,7 +522,9 @@ Dialog {
             appendPoint(point.id || point.pointId || "",
                         numberOrDefault(point.x !== undefined ? point.x : point.px, 0),
                         numberOrDefault(point.y !== undefined ? point.y : point.py, 0),
-                        numberOrDefault(point.z !== undefined ? point.z : point.pz, 0))
+                        numberOrDefault(point.z !== undefined ? point.z : point.pz, 0),
+                        numberOrDefault(point.exposureTimeUs, 0),
+                        numberOrDefault(point.gain, 0))
         }
         if (pointModel.count === 0)
             generatePoints()
@@ -406,8 +546,14 @@ Dialog {
         zStartField.text = String(startZ)
         zStepField.text = String(stepZ)
         moveActionField.text = moveAction
+        moveActionField.cursorPosition = 0
         captureActionField.text = captureAction
         imagePrefixField.text = imagePrefix
+        // SpinBox 的 value 绑定也会被交互销毁，重开时主动刷新
+        countXField.value = countX
+        countYField.value = countY
+        countZField.value = countZ
+        settleField.value = settleMs
 
         if (!hasExplicitLinks)
             automaticOrder()
@@ -427,7 +573,8 @@ Dialog {
         var points = []
         for (var i = 0; i < pointModel.count; ++i) {
             var point = pointModel.get(i)
-            points.push({ id: point.pointId, x: point.px, y: point.py, z: point.pz })
+            points.push({ id: point.pointId, x: point.px, y: point.py, z: point.pz,
+                          exposureTimeUs: point.exposureTimeUs, gain: point.gain })
         }
         var links = []
         for (var j = 0; j < linkModel.count; ++j) {
@@ -462,27 +609,33 @@ Dialog {
     }
 
     component NumberField: FluentTextField {
-        Layout.fillWidth: true
-        Layout.preferredHeight: 28
+        Layout.fillWidth: false
+        Layout.preferredWidth: Theme.fieldNumericWidth
+        Layout.preferredHeight: 32
         font.family: Theme.fontFamilyMono
-        font.pixelSize: 10
-        horizontalAlignment: TextInput.AlignHCenter
+        font.pixelSize: Theme.fontBody
+        horizontalAlignment: TextInput.AlignLeft
     }
 
     component CountField: FluentSpinBox {
         Layout.preferredWidth: 82
-        Layout.preferredHeight: 28
+        Layout.preferredHeight: 32
         from: 1
         to: 50
         compact: true
-        font.pixelSize: 10
+        font.pixelSize: Theme.fontBody
     }
 
     background: Rectangle {
         color: Theme.panel
-        radius: Theme.radiusXLarge
+        radius: Theme.dialogRadius
         border.color: Theme.borderStrong
         border.width: 1
+    }
+    // Fluent elevation：模态弹窗用 overlay 级投影，与背景分层
+    FluentElevation {
+        level: "overlay"
+        target: root
     }
 
     contentItem: Item {
@@ -495,27 +648,43 @@ Dialog {
 
             Rectangle {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 50
-                color: Theme.surface
+                Layout.preferredHeight: 64
+                color: Theme.panel
+
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    height: 1
+                    color: Theme.border
+                }
 
                 RowLayout {
                     anchors.fill: parent
-                    anchors.leftMargin: 16
-                    anchors.rightMargin: 12
+                    anchors.leftMargin: 18
+                    anchors.rightMargin: 16
+                    spacing: 12
+
+                    FluentIconBadge {
+                        iconName: "motion"
+                        size: 38
+                    }
 
                     ColumnLayout {
                         Layout.fillWidth: true
-                        spacing: 1
+                        spacing: 2
                         Label {
                             text: Language.text("XYZ 阵列点位与拍照顺序")
                             color: Theme.textPrimary
-                            font.pixelSize: 14
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontTitle
                             font.weight: Font.DemiBold
                         }
                         Label {
                             text: Language.status(root.statusText)
                             color: root.dirty ? Theme.warning : Theme.textMuted
-                            font.pixelSize: 10
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontCaption
                             elide: Text.ElideRight
                         }
                     }
@@ -537,32 +706,33 @@ Dialog {
                 spacing: 10
 
                 ColumnLayout {
-                    Layout.preferredWidth: 420
+                    Layout.preferredWidth: 390
+                    Layout.maximumWidth: 390
                     Layout.fillHeight: true
                     spacing: 8
 
                     Rectangle {
                         Layout.fillWidth: true
-                        Layout.preferredHeight: axisGrid.implicitHeight + 22
+                        Layout.preferredHeight: axisGrid.implicitHeight + 28
                         color: Theme.panel
-                        radius: Theme.radiusLarge
+                        radius: Theme.cardRadius
                         border.color: Theme.border
                         border.width: 1
 
                         GridLayout {
                             id: axisGrid
                             anchors.fill: parent
-                            anchors.margins: 11
+                            anchors.margins: 14
                             columns: 4
-                            columnSpacing: 7
-                            rowSpacing: 6
+                            columnSpacing: 18
+                            rowSpacing: 8
 
                             FieldLabel { text: Language.text("轴") }
                             FieldLabel { text: Language.text("起点 (mm)") }
                             FieldLabel { text: Language.text("每步 (mm)") }
                             FieldLabel { text: Language.text("点数") }
 
-                            Label { text: "X"; color: Theme.success; font.weight: Font.DemiBold; font.pixelSize: 11 }
+                            Label { text: "X"; color: Theme.success; font.family: Theme.fontFamily; font.weight: Font.DemiBold; font.pixelSize: Theme.fontBodyLarge }
                             NumberField {
                                 id: xStartField
                                 objectName: "arrayStartXField"
@@ -602,6 +772,7 @@ Dialog {
                                 }
                             }
                             CountField {
+                                id: countXField
                                 value: root.countX
                                 onValueModified: {
                                     root.countX = value
@@ -610,7 +781,7 @@ Dialog {
                                 }
                             }
 
-                            Label { text: "Y"; color: Theme.accent; font.weight: Font.DemiBold; font.pixelSize: 11 }
+                            Label { text: "Y"; color: Theme.accentBright; font.family: Theme.fontFamily; font.weight: Font.DemiBold; font.pixelSize: Theme.fontBodyLarge }
                             NumberField {
                                 id: yStartField
                                 objectName: "arrayStartYField"
@@ -650,6 +821,7 @@ Dialog {
                                 }
                             }
                             CountField {
+                                id: countYField
                                 value: root.countY
                                 onValueModified: {
                                     root.countY = value
@@ -658,7 +830,7 @@ Dialog {
                                 }
                             }
 
-                            Label { text: "Z"; color: Theme.warning; font.weight: Font.DemiBold; font.pixelSize: 11 }
+                            Label { text: "Z"; color: Theme.warning; font.family: Theme.fontFamily; font.weight: Font.DemiBold; font.pixelSize: Theme.fontBodyLarge }
                             NumberField {
                                 id: zStartField
                                 objectName: "arrayStartZField"
@@ -698,6 +870,7 @@ Dialog {
                                 }
                             }
                             CountField {
+                                id: countZField
                                 value: root.countZ
                                 onValueModified: {
                                     root.countZ = value
@@ -714,7 +887,8 @@ Dialog {
                             Layout.fillWidth: true
                             text: Language.text("预计 ") + root.totalGeneratedPoints() + Language.text(" 点（点数包含起点）")
                             color: root.totalGeneratedPoints() > 1000 ? Theme.danger : Theme.textMuted
-                            font.pixelSize: 10
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontCaption
                         }
                         ActionButton {
                             label: Language.text("生成点位")
@@ -729,7 +903,8 @@ Dialog {
                             Layout.fillWidth: true
                             text: Language.text("点位列表 · ") + pointModel.count + Language.text(" 点")
                             color: Theme.textPrimary
-                            font.pixelSize: 11
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontBody
                             font.weight: Font.DemiBold
                         }
                         ActionButton {
@@ -746,25 +921,25 @@ Dialog {
                     Rectangle {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
-                        color: Theme.canvas
-                        radius: 5
+                        color: Theme.editor
+                        radius: Theme.cardRadius
                         border.color: Theme.border
                         border.width: 1
                         clip: true
 
                         ColumnLayout {
                             anchors.fill: parent
-                            anchors.margins: 6
-                            spacing: 4
+                            anchors.margins: 8
+                            spacing: 6
 
                             RowLayout {
                                 Layout.fillWidth: true
                                 spacing: 5
-                                Label { text: Language.text("顺序"); Layout.preferredWidth: 30; color: Theme.textMuted; font.pixelSize: 9 }
-                                Label { text: Language.text("点"); Layout.preferredWidth: 38; color: Theme.textMuted; font.pixelSize: 9 }
-                                Label { text: "X"; Layout.fillWidth: true; color: Theme.success; font.pixelSize: 9 }
-                                Label { text: "Y"; Layout.fillWidth: true; color: Theme.accent; font.pixelSize: 9 }
-                                Label { text: "Z"; Layout.fillWidth: true; color: Theme.warning; font.pixelSize: 9 }
+                                Label { text: Language.text("顺序"); Layout.preferredWidth: 32; color: Theme.textMuted; font.family: Theme.fontFamily; font.pixelSize: Theme.fontCaption; font.weight: Font.DemiBold }
+                                Label { text: Language.text("点"); Layout.preferredWidth: 42; color: Theme.textMuted; font.family: Theme.fontFamily; font.pixelSize: Theme.fontCaption; font.weight: Font.DemiBold }
+                                Label { text: "X"; Layout.fillWidth: true; color: Theme.success; font.family: Theme.fontFamily; font.pixelSize: Theme.fontCaption; font.weight: Font.DemiBold }
+                                Label { text: "Y"; Layout.fillWidth: true; color: Theme.accentBright; font.family: Theme.fontFamily; font.pixelSize: Theme.fontCaption; font.weight: Font.DemiBold }
+                                Label { text: "Z"; Layout.fillWidth: true; color: Theme.warning; font.family: Theme.fontFamily; font.pixelSize: Theme.fontCaption; font.weight: Font.DemiBold }
                             }
 
                             ListView {
@@ -783,8 +958,8 @@ Dialog {
                                     required property real py
                                     required property real pz
                                     width: ListView.view.width
-                                    height: 32
-                                    radius: Theme.radius
+                                    height: 38
+                                    radius: Theme.controlRadius
                                     color: pointRow.pointId === root.selectedPointId ? Theme.accentSoft
                                          : (pointHover.containsMouse ? Theme.panel : "transparent")
                                     border.color: pointRow.pointId === root.selectedPointId ? Theme.accent : "transparent"
@@ -801,7 +976,8 @@ Dialog {
                                             text: root.sequenceNumberFor(pointRow.pointId) > 0
                                                   ? root.sequenceNumberFor(pointRow.pointId) : "-"
                                             color: root.sequenceNumberFor(pointRow.pointId) > 0 ? Theme.success : Theme.textMuted
-                                            font.pixelSize: 9
+                                            font.family: Theme.fontFamily
+                                            font.pixelSize: Theme.fontCaption
                                             horizontalAlignment: Text.AlignHCenter
                                         }
                                         Label {
@@ -809,28 +985,43 @@ Dialog {
                                             text: pointRow.pointId
                                             color: Theme.textSecondary
                                             font.family: Theme.fontFamilyMono
-                                            font.pixelSize: 9
+                                            font.pixelSize: Theme.fontMicro
                                         }
                                         NumberField {
-                                            Layout.fillWidth: true
-                                            Layout.minimumWidth: 52
-                                            Layout.preferredHeight: 24
+                                            Layout.preferredHeight: 28
                                             text: pointRow.px
-                                            onEditingFinished: root.updatePoint(pointRow.index, "px", Number(text))
+                                            onEditingFinished: {
+                                                var num = Number(text)
+                                                if (text.trim() === "" || !isFinite(num)) {
+                                                    text = pointRow.px
+                                                    return
+                                                }
+                                                root.updatePoint(pointRow.index, "px", num)
+                                            }
                                         }
                                         NumberField {
-                                            Layout.fillWidth: true
-                                            Layout.minimumWidth: 52
-                                            Layout.preferredHeight: 24
+                                            Layout.preferredHeight: 28
                                             text: pointRow.py
-                                            onEditingFinished: root.updatePoint(pointRow.index, "py", Number(text))
+                                            onEditingFinished: {
+                                                var num = Number(text)
+                                                if (text.trim() === "" || !isFinite(num)) {
+                                                    text = pointRow.py
+                                                    return
+                                                }
+                                                root.updatePoint(pointRow.index, "py", num)
+                                            }
                                         }
                                         NumberField {
-                                            Layout.fillWidth: true
-                                            Layout.minimumWidth: 52
-                                            Layout.preferredHeight: 24
+                                            Layout.preferredHeight: 28
                                             text: pointRow.pz
-                                            onEditingFinished: root.updatePoint(pointRow.index, "pz", Number(text))
+                                            onEditingFinished: {
+                                                var num = Number(text)
+                                                if (text.trim() === "" || !isFinite(num)) {
+                                                    text = pointRow.pz
+                                                    return
+                                                }
+                                                root.updatePoint(pointRow.index, "pz", num)
+                                            }
                                         }
                                     }
 
@@ -860,7 +1051,8 @@ Dialog {
                             Layout.fillWidth: true
                             text: Language.text("连线即拍照顺序 · ") + root.sequenceIds.length + Language.text(" 个有序点")
                             color: Theme.textPrimary
-                            font.pixelSize: 11
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontBody
                             font.weight: Font.DemiBold
                         }
                         ActionButton {
@@ -882,7 +1074,7 @@ Dialog {
                     Rectangle {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
-                        radius: Theme.radiusLarge
+                        radius: Theme.cardRadius
                         color: Theme.editor
                         border.color: root.connectMode ? Theme.warning : Theme.border
                         border.width: 1
@@ -899,6 +1091,8 @@ Dialog {
                             Canvas {
                                 id: linkCanvas
                                 anchors.fill: parent
+                                property bool themeDarkMode: Theme.darkMode
+                                onThemeDarkModeChanged: requestPaint()
 
                                 property int graphRevision: root.revision
                                 property var positions: root.pointPositions
@@ -906,6 +1100,7 @@ Dialog {
                                 onPositionsChanged: requestPaint()
                                 onWidthChanged: requestPaint()
                                 onHeightChanged: requestPaint()
+                                Component.onCompleted: requestPaint()
 
                                 onPaint: {
                                     var ctx = getContext("2d")
@@ -954,7 +1149,7 @@ Dialog {
                                         // 而不是连线插入顺序，避免两套编号对不上
                                         var step = root.linkStepNumber(i)
                                         if (step > 0) {
-                                            ctx.font = "9px sans-serif"
+                                            ctx.font = Theme.fontMicro + 'px "' + Theme.fontFamily + '"'
                                             ctx.fillText(String(step),
                                                          (fromPoint.x + toPoint.x) / 2 + 4,
                                                          (fromPoint.y + toPoint.y) / 2 - 4)
@@ -970,9 +1165,9 @@ Dialog {
                                     id: graphPoint
                                     required property int index
                                     required property string pointId
-                                    width: 22
-                                    height: 22
-                                    radius: 11
+                                    width: 26
+                                    height: 26
+                                    radius: 13
                                     x: {
                                         root.revision
                                         var position = root.pointPositions[graphPoint.index]
@@ -998,8 +1193,9 @@ Dialog {
                                         anchors.centerIn: parent
                                         text: root.sequenceNumberFor(graphPoint.pointId) > 0
                                               ? root.sequenceNumberFor(graphPoint.pointId) : ""
-                                        color: Theme.accentHover
-                                        font.pixelSize: 8
+                                        color: Theme.accentBright
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: Theme.fontMicro
                                         font.weight: Font.DemiBold
                                     }
 
@@ -1016,23 +1212,24 @@ Dialog {
                                 visible: pointModel.count === 0
                                 text: Language.text("生成点位后在这里设置拍照顺序")
                                 color: Theme.textMuted
-                                font.pixelSize: 11
+                                font.family: Theme.fontFamily
+                                font.pixelSize: Theme.fontCaption
                             }
                         }
                     }
 
                     Rectangle {
                         Layout.fillWidth: true
-                        Layout.preferredHeight: 86
-                        color: Theme.panel
-                        radius: 5
+                        Layout.preferredHeight: 172
+                        color: Theme.surface
+                        radius: Theme.cardRadius
                         border.color: Theme.border
                         border.width: 1
 
                         ColumnLayout {
                             anchors.fill: parent
-                            anchors.margins: 8
-                            spacing: 6
+                            anchors.margins: 10
+                            spacing: 8
 
                             RowLayout {
                                 Layout.fillWidth: true
@@ -1041,8 +1238,9 @@ Dialog {
                                 FieldLabel { text: Language.text("移动动作") }
                                 NumberField {
                                     Layout.fillWidth: true
+                                    Layout.minimumWidth: 110
                                     id: moveActionField
-                                objectName: "arrayMoveActionField"
+                                    objectName: "arrayMoveActionField"
                                     placeholderText: Language.text("留空跳过")
                                     onEditingFinished: {
                                         root.moveAction = text
@@ -1050,13 +1248,64 @@ Dialog {
                                         root.revision += 1
                                     }
                                 }
+                                FieldLabel { text: Language.text("拍照相机") }
+                                FluentComboBox {
+                                    id: captureCameraCombo
+                                    objectName: "arrayCaptureCameraCombo"
+                                    readonly property var cameraChoices: {
+                                        root.cameraNames
+                                        root.captureAction
+                                        return root.captureCameraChoices(root.captureAction)
+                                    }
+                                    Layout.fillWidth: true
+                                    Layout.minimumWidth: 110
+                                    Layout.preferredHeight: 32
+                                    compact: true
+                                    model: cameraChoices
+                                    textRole: "label"
+                                    valueRole: "value"
+                                    popupMinimumWidth: 190
+                                    accessibleLabel: Language.text("拍照相机")
+                                    modified: root.isCaptureCameraUnavailable(root.captureAction)
+                                    Binding on currentIndex {
+                                        value: root.captureCameraChoiceIndex(captureCameraCombo.cameraChoices,
+                                                                             root.captureAction)
+                                        restoreMode: Binding.RestoreBindingOrValue
+                                    }
+                                    onActivated: function(index) {
+                                        var option = cameraChoices[index]
+                                        if (!option || option.custom === true || option.unavailable)
+                                            return
+                                        if (String(option.value || "").trim() === "")
+                                            return
+                                        root.setCaptureCamera(option.value)
+                                    }
+                                }
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 7
+
                                 FieldLabel { text: Language.text("拍照动作") }
                                 NumberField {
                                     Layout.fillWidth: true
+                                    Layout.minimumWidth: 110
                                     id: captureActionField
-                                objectName: "arrayCaptureActionField"
+                                    objectName: "arrayCaptureActionField"
                                     onEditingFinished: {
                                         root.captureAction = text
+                                        root.dirty = true
+                                        root.revision += 1
+                                    }
+                                }
+                                FieldLabel { text: Language.text("图片前缀") }
+                                NumberField {
+                                    Layout.preferredWidth: 88
+                                    id: imagePrefixField
+                                    objectName: "arrayImagePrefixField"
+                                    onEditingFinished: {
+                                        root.imagePrefix = text
                                         root.dirty = true
                                         root.revision += 1
                                     }
@@ -1069,7 +1318,8 @@ Dialog {
 
                                 FieldLabel { text: Language.text("稳定等待") }
                                 CountField {
-                                    Layout.preferredWidth: 76
+                                    id: settleField
+                                    Layout.preferredWidth: Theme.fieldNumericWidth
                                     from: 0
                                     to: 60000
                                     stepSize: 10
@@ -1100,18 +1350,48 @@ Dialog {
                                         onClicked: root.setFailurePolicy("stop")
                                     }
                                 }
-
                                 Item { Layout.fillWidth: true }
-                                FieldLabel { text: Language.text("图片前缀") }
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 7
+
+                                FieldLabel { text: Language.text("选中点曝光 (μs)") }
                                 NumberField {
-                                    Layout.preferredWidth: 100
-                                    id: imagePrefixField
-                                objectName: "arrayImagePrefixField"
+                                    Layout.preferredWidth: 92
+                                    id: exposureField
+                                    text: root.selectedPointValue("exposureTimeUs")
                                     onEditingFinished: {
-                                        root.imagePrefix = text
-                                        root.dirty = true
-                                        root.revision += 1
+                                        var value = Number(text)
+                                        if (text.trim() === "" || !isFinite(value)) {
+                                            text = root.selectedPointValue("exposureTimeUs")
+                                            return
+                                        }
+                                        root.updateSelectedPointValue("exposureTimeUs", value)
                                     }
+                                }
+                                FieldLabel { text: Language.text("选中点增益") }
+                                NumberField {
+                                    Layout.preferredWidth: 76
+                                    id: gainField
+                                    text: root.selectedPointValue("gain")
+                                    onEditingFinished: {
+                                        var value = Number(text)
+                                        if (text.trim() === "" || !isFinite(value)) {
+                                            text = root.selectedPointValue("gain")
+                                            return
+                                        }
+                                        root.updateSelectedPointValue("gain", value)
+                                    }
+                                }
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: Language.text("动作脚本可用 point.exposureTimeUs / point.gain")
+                                    color: Theme.textMuted
+                                    font.family: Theme.fontFamily
+                                    font.pixelSize: Theme.fontCaption
+                                    elide: Text.ElideRight
                                 }
                             }
                         }
@@ -1123,7 +1403,8 @@ Dialog {
                               ? Language.text("连线模式：点击起点，再点击终点；之后会自动把终点作为新的起点。")
                               : Language.text("箭头编号即列表序号（第 N 步）；修改坐标不会改变拍照顺序。")
                         color: root.connectMode ? Theme.warning : Theme.textMuted
-                        font.pixelSize: 9
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontCaption
                         elide: Text.ElideRight
                     }
                 }
@@ -1131,7 +1412,7 @@ Dialog {
 
             Rectangle {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 50
+                Layout.preferredHeight: 56
                 color: Theme.surface
 
                 RowLayout {
@@ -1143,7 +1424,8 @@ Dialog {
                         Layout.fillWidth: true
                         text: Language.text("点为实际 XYZ 坐标（mm），连线决定拍照先后顺序")
                         color: Theme.textMuted
-                        font.pixelSize: 9
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontCaption
                     }
                     ActionButton {
                         label: Language.text("取消")

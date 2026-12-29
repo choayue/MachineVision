@@ -24,6 +24,13 @@ void ScriptEngineView::attachEngine(AlgorithmScriptEngine *engine)
         m_lastError = message;
         emit lastErrorChanged();
     });
+    // 引擎每次执行会清空 lastError，镜像需跟随清空，避免成功后仍显示旧错误
+    connect(m_engine, &AlgorithmScriptEngine::lastErrorChanged, this, [this]() {
+        if (!m_engine)
+            return;
+        m_lastError = m_engine->lastError();
+        emit lastErrorChanged();
+    });
 }
 
 void ScriptEngineView::updateResult(const QString &imageUrl, const QString &verdict)
@@ -50,5 +57,5 @@ void ScriptEngineView::stop()
 {
     if (!m_engine)
         return;
-    QMetaObject::invokeMethod(m_engine, "stop", Qt::QueuedConnection);
+    m_engine->stop();
 }

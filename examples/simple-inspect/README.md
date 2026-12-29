@@ -1,7 +1,11 @@
-# 单轴取图检测（IO 启动 + Modbus 回传）
+# 独立样例：单轴灰度均值检测（IO 启动 + Modbus 回传）
 
 一个轴把物料送到拍照位 → 相机采图 → 脚本计算灰度均值并判定 OK/NG →
 通过 Modbus TCP 回传结果 → 轴回原点 → 等待下一次启动按钮。
+
+> 这是保留的独立灰度回传样例。应用首次启动自动生成的默认工作区已改为
+> “进拍照位 → 拍照 → 圆查找 → 直线查找 → 退回原点”，完整模拟器配置见
+> [`docs/default-workspace.md`](../../docs/default-workspace.md)。
 
 示例文件：
 
@@ -30,14 +34,12 @@ wait（等待启动）
   - `401` = 灰度均值（取整）
 - 阈值：脚本里 `grayMean > 20` 判 OK，可按需修改
 
-## 开箱即用（默认配置）
+## 作为独立示例运行
 
-应用默认就是这套示例：
-
-- 运动：单轴 `X`（模拟）+ 点位 `photo`（X=100）/ `home`（X=0）
-- 相机：模拟相机 `camera1`（640×480），启动后自动连接
+- 运动：单轴 `X`（测试中使用模拟轴）+ 点位 `photo`（X=100）/ `home`（X=0）
+- 相机：`camera1`（自动化测试注入测试替身；应用运行时需自行连接真实相机）
 - PLC：默认连接 `modbus1` = `127.0.0.1:15020`（设备模拟器默认端口）
-- 状态机：`StateMachines/main.json` 缺失时自动写入本示例
+- 状态机：`examples/simple-inspect/machine.json`，不会在首次启动时自动写入
 
 ### 用设备模拟器当 PLC（无硬件）
 
@@ -46,7 +48,7 @@ wait（等待启动）
    cmake --build build --target appDeviceSimulator -j4
    ./build/appDeviceSimulator.app/Contents/MacOS/appDeviceSimulator
    ```
-   勾选「OpenPLC 兼容模式」不是必须的；普通从站模式即可。启动从站（默认 15020）。
+   本示例只回传 400/401，普通从站模式即可，不需要运动控制器映射。
 2. 应用里启动 → 登录 → 连接页选中 `modbus1` →「建立连接」
 3. 打开状态机页（会自动载入示例），点「运行流程」进入等待启动
 4. **模拟按下启动按钮**：在设备模拟器寄存器表把 **寄存器 0 写成 1**
@@ -75,7 +77,8 @@ cmake --build build --target machinevisionTests -j4
 ./build/machinevisionTests SimpleInspectStop
 ```
 
-界面截图见 [`docs/images/run-example.png`](../../docs/images/run-example.png)。
+应用当前默认运行工作区见
+[`docs/default-workspace.md`](../../docs/default-workspace.md)。
 
 ## 接真实设备
 

@@ -20,16 +20,19 @@ Popup {
     anchors.centerIn: Overlay.overlay
     closePolicy: Popup.CloseOnEscape
 
-    enter: Transition {
-        NumberAnimation { property: "opacity"; from: 0; to: 1
-                          duration: Theme.durationFast; easing.type: Easing.OutCubic }
+    // 统一浮层过渡：淡入 + 上浮 + 轻微放大
+    FluentPopupTransition {
+        id: popupTransition
+        target: root
+        riseDistance: 14
     }
-    exit: Transition {
-        NumberAnimation { property: "opacity"; from: 1; to: 0
-                          duration: Theme.durationFast; easing.type: Easing.InCubic }
-    }
+    enter: popupTransition.enterTransition
+    exit: popupTransition.exitTransition
 
     ScriptReference { id: reference }
+
+    // 缓存过滤结果，避免每个 delegate 都重算整个列表（O(n²)）
+    readonly property var filtered: filteredEntries()
 
     function filteredEntries() {
         var all = reference.functions()
@@ -48,31 +51,45 @@ Popup {
 
     background: Rectangle {
         color: Theme.surfaceRaised
-        radius: Theme.radiusLarge
-        border.color: Theme.border
+        radius: Theme.dialogRadius
+        border.color: Theme.borderStrong
         border.width: 1
+    }
+    // Fluent elevation：模态弹窗用 overlay 级投影，与背景分层
+    FluentElevation {
+        level: "overlay"
+        target: root
     }
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: 16
-        spacing: 10
+        anchors.margins: 18
+        spacing: 12
 
         RowLayout {
             Layout.fillWidth: true
+            spacing: 12
+
+            FluentIconBadge {
+                iconName: "functions"
+                size: 38
+            }
+
             ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 2
                 Label {
                     text: Language.text("脚本函数提示")
                     color: Theme.textPrimary
-                    font.pixelSize: 16
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontTitle
                     font.weight: Font.DemiBold
                 }
                 Label {
                     text: Language.text("以下是可以直接在脚本中调用的 MachineVision 函数；JS 内置函数不在此列出。")
                     color: Theme.textMuted
-                    font.pixelSize: 10
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontCaption
                     wrapMode: Text.WordWrap
                 }
             }
@@ -86,10 +103,17 @@ Popup {
 
         FluentTextField {
             Layout.fillWidth: true
-            Layout.preferredHeight: 32
             placeholderText: Language.text("搜索函数名、参数或用途…")
             text: root.query
             onTextEdited: root.query = text
+        }
+
+        FluentInfoBar {
+            Layout.fillWidth: true
+            severity: "info"
+            title: Language.text("窗口脚本生产字段")
+            message: Language.text("状态机驱动的窗口脚本返回 { fields: { 字段名: 值 } } 可写入当前工件模板；字段仍由模板校验。")
+            closable: false
         }
 
         Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
@@ -99,10 +123,12 @@ Popup {
             Layout.fillHeight: true
             clip: true
 
+            ScrollBar.vertical: FluentScrollBar { }
+
             ListView {
                 id: functionList
                 width: parent.width
-                model: root.filteredEntries()
+                model: root.filtered
                 spacing: 3
                 clip: true
 
@@ -117,42 +143,46 @@ Popup {
                     Label {
                         Layout.fillWidth: true
                         visible: functionRow.index === 0
-                                 || root.filteredEntries()[functionRow.index - 1].category
+                                 || root.filtered[functionRow.index - 1].category
                                     !== functionRow.modelData.category
                         text: functionRow.modelData.category
-                        color: Theme.accent
-                        font.pixelSize: 10
+                        color: Theme.accentBright
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontCaption
                         font.weight: Font.DemiBold
-                        topPadding: 5
+                        topPadding: 6
                     }
 
                     Rectangle {
                         Layout.fillWidth: true
-                        Layout.preferredHeight: functionContent.implicitHeight + 12
+                        Layout.preferredHeight: functionContent.implicitHeight + 16
                         radius: Theme.controlRadius
                         color: functionHover.containsMouse ? Theme.hover : Theme.surface
+                        border.width: 1
+                        border.color: functionHover.containsMouse ? Theme.borderStrong : Theme.border
 
                         ColumnLayout {
                             id: functionContent
                             anchors.left: parent.left
                             anchors.right: parent.right
                             anchors.verticalCenter: parent.verticalCenter
-                            anchors.leftMargin: 10
-                            anchors.rightMargin: 10
-                            spacing: 2
+                            anchors.leftMargin: 12
+                            anchors.rightMargin: 12
+                            spacing: 3
 
                             Label {
                                 text: functionRow.modelData.signature
                                 color: Theme.textPrimary
                                 font.family: Theme.fontFamilyMono
-                                font.pixelSize: 11
+                                font.pixelSize: Theme.fontBody
                                 font.weight: Font.DemiBold
                             }
                             Label {
                                 Layout.fillWidth: true
                                 text: functionRow.modelData.description
                                 color: Theme.textMuted
-                                font.pixelSize: 10
+                                font.family: Theme.fontFamily
+                                font.pixelSize: Theme.fontCaption
                                 wrapMode: Text.WordWrap
                             }
                         }
@@ -172,9 +202,10 @@ Popup {
             Layout.fillWidth: true
             Label {
                 Layout.fillWidth: true
-                text: Language.text("共 ") + root.filteredEntries().length + Language.text(" 个函数")
+                text: Language.text("共 ") + root.filtered.length + Language.text(" 个函数")
                 color: Theme.textMuted
-                font.pixelSize: 10
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontCaption
             }
             FluentButton {
                 label: Language.text("关闭")

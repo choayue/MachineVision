@@ -222,8 +222,11 @@ int SerialConnection::sendHex(const QString &hex)
     const QByteArray payload = QByteArray::fromHex(
         hex.simplified().remove(QLatin1Char(' ')).toLatin1());
     const qint64 written = m_serial->write(payload);
-    if (written < 0)
+    if (written < 0) {
+        setStatusText(m_serial->errorString());
+        reportFailure(m_statusText);
         return -1;
+    }
     m_serial->flush();
     return static_cast<int>(written);
 }

@@ -6,6 +6,7 @@
 // 封装了 Qt 文件 API，供 QML 前端直接调用，简化脚本与配置文件的存取。
 
 #include <QObject>
+#include <QSize>
 #include <QtQml/qqmlregistration.h>
 #include <QJSEngine>
 #include <QQmlEngine>
@@ -33,6 +34,9 @@ public:
     Q_INVOKABLE QString scriptDir() const;
     // 应用数据根目录（开发环境即项目根，打包后为应用数据目录）
     Q_INVOKABLE QString dataRoot() const;
+    Q_INVOKABLE QString tempDir() const;
+    // 读取图像文件头中的真实像素尺寸；非本地文件或无法解析时返回无效 QSize
+    Q_INVOKABLE QSize imageSize(const QString &path) const;
     // 在系统文件管理器中打开目录（传入文件则打开其所在目录）
     Q_INVOKABLE bool revealPath(const QString &path) const;
     // 加载指定键名的设置值，从持久化存储中读取
@@ -44,6 +48,8 @@ public:
     Q_INVOKABLE QString connDir() const;
     // 返回状态机定义文件的目录路径
     Q_INVOKABLE QString stateMachineDir() const;
+    // 首次启动生成可直接运行的标定/检测样例图；已存在的文件绝不覆盖
+    Q_INVOKABLE QString ensureDefaultSampleImages() const;
 };
 
 #endif // FILECONFIG_H

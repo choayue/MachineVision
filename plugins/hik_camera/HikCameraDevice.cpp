@@ -5,6 +5,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QRegularExpression>
+#include <QSet>
 
 #ifdef MACHINEVISION_HAS_HIK_MVS_SDK
 #include "PixelType.h"
@@ -130,7 +131,7 @@ void HikCameraDevice::setConfig(const QVariantMap &config)
 
 QVariantMap HikCameraDevice::parameterValues() const
 {
-    return {
+    QVariantMap values{
         {QStringLiteral("exposureTimeUs"),
          m_config.value(QStringLiteral("exposureTimeUs"), 5000.0).toDouble()},
         {QStringLiteral("gain"),
@@ -150,6 +151,164 @@ QVariantMap HikCameraDevice::parameterValues() const
         {QStringLiteral("triggerSource"),
          m_config.value(QStringLiteral("triggerSource"), QString()).toString()},
         {QStringLiteral("timeoutMs"), m_captureTimeoutMs}
+    };
+    const QSet<QString> knownKeys{
+        QStringLiteral("exposureTimeUs"), QStringLiteral("gain"),
+        QStringLiteral("frameRate"), QStringLiteral("pixelFormat"),
+        QStringLiteral("offsetX"), QStringLiteral("offsetY"),
+        QStringLiteral("width"), QStringLiteral("height"),
+        QStringLiteral("triggerSource"), QStringLiteral("timeoutMs")
+    };
+    for (auto it = m_config.constBegin(); it != m_config.constEnd(); ++it) {
+        if (!knownKeys.contains(it.key()))
+            values.insert(it.key(), it.value());
+    }
+    return values;
+}
+
+QVariantMap HikCameraDevice::parameterSchema() const
+{
+    return parameterSchemaDefinition();
+}
+
+QVariantMap HikCameraDevice::parameterSchemaDefinition()
+{
+    return {
+        {QStringLiteral("schemaVersion"), 1},
+        {QStringLiteral("id"), QStringLiteral("hikrobot.mvs.camera")},
+        {QStringLiteral("revision"), 1},
+        {QStringLiteral("groups"), QVariantList{
+             QVariantMap{{QStringLiteral("id"), QStringLiteral("exposure")},
+                         {QStringLiteral("label"), QStringLiteral("曝光与增益")},
+                         {QStringLiteral("order"), 10}},
+             QVariantMap{{QStringLiteral("id"), QStringLiteral("image")},
+                         {QStringLiteral("label"), QStringLiteral("图像")},
+                         {QStringLiteral("order"), 20}},
+             QVariantMap{{QStringLiteral("id"), QStringLiteral("capture")},
+                         {QStringLiteral("label"), QStringLiteral("采集")},
+                         {QStringLiteral("order"), 30}}
+         }},
+        {QStringLiteral("parameters"), QVariantList{
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("exposureTimeUs")},
+                 {QStringLiteral("type"), QStringLiteral("number")},
+                 {QStringLiteral("label"), QStringLiteral("曝光 us")},
+                 {QStringLiteral("default"), 5000.0},
+                 {QStringLiteral("minimum"), 1.0},
+                 {QStringLiteral("maximum"), 10000000.0},
+                 {QStringLiteral("step"), 1.0},
+                 {QStringLiteral("decimals"), 3},
+                 {QStringLiteral("unit"), QStringLiteral("µs")},
+                 {QStringLiteral("group"), QStringLiteral("exposure")},
+                 {QStringLiteral("order"), 10}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("gain")},
+                 {QStringLiteral("type"), QStringLiteral("number")},
+                 {QStringLiteral("label"), QStringLiteral("增益")},
+                 {QStringLiteral("default"), 0.0},
+                 {QStringLiteral("minimum"), -100.0},
+                 {QStringLiteral("maximum"), 1000.0},
+                 {QStringLiteral("step"), 0.1},
+                 {QStringLiteral("decimals"), 2},
+                 {QStringLiteral("group"), QStringLiteral("exposure")},
+                 {QStringLiteral("order"), 20}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("frameRate")},
+                 {QStringLiteral("type"), QStringLiteral("number")},
+                 {QStringLiteral("label"), QStringLiteral("帧率")},
+                 {QStringLiteral("default"), 30.0},
+                 {QStringLiteral("minimum"), 0.1},
+                 {QStringLiteral("maximum"), 1000.0},
+                 {QStringLiteral("step"), 0.1},
+                 {QStringLiteral("decimals"), 2},
+                 {QStringLiteral("unit"), QStringLiteral("fps")},
+                 {QStringLiteral("group"), QStringLiteral("exposure")},
+                 {QStringLiteral("order"), 30}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("pixelFormat")},
+                 {QStringLiteral("type"), QStringLiteral("enum")},
+                 {QStringLiteral("label"), QStringLiteral("像素格式")},
+                 {QStringLiteral("default"), QStringLiteral("BGR8")},
+                 {QStringLiteral("group"), QStringLiteral("image")},
+                 {QStringLiteral("order"), 40},
+                 {QStringLiteral("options"), QVariantList{
+                      QVariantMap{{QStringLiteral("value"), QStringLiteral("Mono8")}},
+                      QVariantMap{{QStringLiteral("value"), QStringLiteral("RGB8")}},
+                      QVariantMap{{QStringLiteral("value"), QStringLiteral("BGR8")}}
+                  }}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("width")},
+                 {QStringLiteral("type"), QStringLiteral("integer")},
+                 {QStringLiteral("label"), QStringLiteral("宽度")},
+                 {QStringLiteral("default"), 640},
+                 {QStringLiteral("minimum"), 1},
+                 {QStringLiteral("maximum"), 16384},
+                 {QStringLiteral("step"), 1},
+                 {QStringLiteral("unit"), QStringLiteral("px")},
+                 {QStringLiteral("group"), QStringLiteral("image")},
+                 {QStringLiteral("order"), 50}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("height")},
+                 {QStringLiteral("type"), QStringLiteral("integer")},
+                 {QStringLiteral("label"), QStringLiteral("高度")},
+                 {QStringLiteral("default"), 480},
+                 {QStringLiteral("minimum"), 1},
+                 {QStringLiteral("maximum"), 16384},
+                 {QStringLiteral("step"), 1},
+                 {QStringLiteral("unit"), QStringLiteral("px")},
+                 {QStringLiteral("group"), QStringLiteral("image")},
+                 {QStringLiteral("order"), 60}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("offsetX")},
+                 {QStringLiteral("type"), QStringLiteral("integer")},
+                 {QStringLiteral("label"), QStringLiteral("ROI X")},
+                 {QStringLiteral("default"), 0},
+                 {QStringLiteral("minimum"), 0},
+                 {QStringLiteral("maximum"), 16384},
+                 {QStringLiteral("step"), 1},
+                 {QStringLiteral("unit"), QStringLiteral("px")},
+                 {QStringLiteral("group"), QStringLiteral("image")},
+                 {QStringLiteral("order"), 70}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("offsetY")},
+                 {QStringLiteral("type"), QStringLiteral("integer")},
+                 {QStringLiteral("label"), QStringLiteral("ROI Y")},
+                 {QStringLiteral("default"), 0},
+                 {QStringLiteral("minimum"), 0},
+                 {QStringLiteral("maximum"), 16384},
+                 {QStringLiteral("step"), 1},
+                 {QStringLiteral("unit"), QStringLiteral("px")},
+                 {QStringLiteral("group"), QStringLiteral("image")},
+                 {QStringLiteral("order"), 80}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("triggerSource")},
+                 {QStringLiteral("type"), QStringLiteral("string")},
+                 {QStringLiteral("label"), QStringLiteral("触发源")},
+                 {QStringLiteral("default"), QString()},
+                 {QStringLiteral("group"), QStringLiteral("capture")},
+                 {QStringLiteral("order"), 90}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("timeoutMs")},
+                 {QStringLiteral("type"), QStringLiteral("integer")},
+                 {QStringLiteral("label"), QStringLiteral("超时 ms")},
+                 {QStringLiteral("default"), 1000},
+                 {QStringLiteral("minimum"), 1},
+                 {QStringLiteral("maximum"), 600000},
+                 {QStringLiteral("step"), 1},
+                 {QStringLiteral("unit"), QStringLiteral("ms")},
+                 {QStringLiteral("group"), QStringLiteral("capture")},
+                 {QStringLiteral("order"), 100}
+             }
+         }}
     };
 }
 
@@ -212,13 +371,27 @@ void HikCameraDevice::disconnect()
 
 QVariant HikCameraDevice::capture()
 {
+    return captureInternal(true);
+}
+
+QVariant HikCameraDevice::grabFrame()
+{
+    return captureInternal(false);
+}
+
+QVariant HikCameraDevice::captureInternal(bool persist)
+{
 #ifndef MACHINEVISION_HAS_HIK_MVS_SDK
     setStatusText(QStringLiteral("Hikrobot MVS SDK is not configured"));
     return {};
 #else
     if (!m_connected) {
-        if (!openDevice(nullptr)) {
-            setStatusText(QStringLiteral("Camera is not connected"));
+        QString openError;
+        if (!openDevice(&openError)) {
+            // 自动打开失败可能已创建句柄，必须关闭释放独占占用，并带真实 SDK 错误
+            closeDevice();
+            setStatusText(openError.isEmpty() ? QStringLiteral("Camera is not connected")
+                                              : openError);
             return {};
         }
         setConnected(true);
@@ -261,10 +434,12 @@ QVariant HikCameraDevice::capture()
         emit dimensionsChanged();
     }
 
-    QString error;
-    if (!saveImage(image, &error)) {
-        setStatusText(error);
-        return {};
+    if (persist) {
+        QString error;
+        if (!saveImage(image, &error)) {
+            setStatusText(error);
+            return {};
+        }
     }
     setStatusText(QStringLiteral("Connected - Hikrobot %1x%2")
                       .arg(image.width())

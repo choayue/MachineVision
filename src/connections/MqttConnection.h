@@ -6,6 +6,7 @@
 #include "AbstractConnection.h"
 #include <QtQml/qqmlregistration.h>
 #include <QByteArray>
+#include <QSet>
 
 class QTcpSocket;
 class QTimer;
@@ -66,12 +67,11 @@ signals:
 private:
     void setStatusText(const QString &text);
     void setConnected(bool connected);
-    void sendPacket(const QByteArray &body, quint8 fixedHeader);
+    bool sendPacket(const QByteArray &body, quint8 fixedHeader);
     void processIncoming();
-    void handlePacket(quint8 type, const QByteArray &payload);
+    void handlePacket(quint8 fixedHeader, const QByteArray &payload);
     void scheduleReconnect();
     static QByteArray encodeString(const QString &value);
-    static QByteArray encodeRemainingLength(int length);
 
     QTcpSocket *m_socket{nullptr};
     QTimer *m_pingTimer{nullptr};
@@ -87,6 +87,7 @@ private:
     bool m_connected{false};
     bool m_manualDisconnect{false};
     quint16 m_nextPacketId{1};
+    QSet<quint16> m_qos2Pending;
     QString m_statusText{QStringLiteral("未连接")};
 };
 

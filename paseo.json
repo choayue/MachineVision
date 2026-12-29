@@ -1,0 +1,6 @@
+{
+  "worktree": {
+    "setup": "npm install",
+    "teardown": "docker compose down"
+  }
+}

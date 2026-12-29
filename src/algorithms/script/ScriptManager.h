@@ -9,6 +9,7 @@
 #include <QObject>
 #include <QList>
 #include <QSet>
+#include <QVariantMap>
 #include <QtQml/qqmlregistration.h>
 #include "algorithms/script/AlgorithmScriptEngine.h"
 
@@ -48,6 +49,8 @@ class ScriptManager : public QObject
                WRITE setProductionStore NOTIFY productionStoreChanged)
     Q_PROPERTY(QObject* motionManager READ motionManager
                WRITE setMotionManager NOTIFY motionManagerChanged)
+    Q_PROPERTY(QObject* calibrationManager READ calibrationManager
+               WRITE setCalibrationManager NOTIFY calibrationManagerChanged)
     QML_ELEMENT
 
 public:
@@ -95,6 +98,10 @@ public:
     QObject *motionManager() const;
     // 设置运动管理器，并同步到所有已有脚本引擎
     void setMotionManager(QObject *manager);
+    // 获取标定管理器
+    QObject *calibrationManager() const { return m_calibrationManager; }
+    // 设置标定管理器，并同步到所有已有脚本引擎
+    void setCalibrationManager(QObject *manager);
     // 设置状态机运行器，并注入所有脚本引擎（脚本 raiseEvent 使用）
     Q_INVOKABLE void setStateMachineRunner(QObject *runner);
     // 设置当前物料检测结果存储，并注入所有脚本引擎
@@ -104,18 +111,54 @@ public:
     Q_INVOKABLE QObject* createEngine();
     // 创建不占用图像窗口索引的独立执行引擎，供状态机运行时使用
     Q_INVOKABLE QObject* createExecutionEngine();
+    // 创建硬隔离的离线复测引擎：保留视觉算法/本地图像，拒绝设备与生产写入
+    Q_INVOKABLE QObject* createOfflineEngine();
     // 移除并销毁指定索引位置的脚本引擎
     Q_INVOKABLE void removeEngineAt(int index);
     // 获取指定索引位置的脚本引擎
     Q_INVOKABLE QObject* engineAt(int index) const;
     // 确保脚本引擎数量至少达到 count，不足则自动创建
     Q_INVOKABLE void ensureCount(int count);
+    // 部署环境探测：条码/OCR 编译能力、Tesseract 版本、tessdata 目录及语言包。
+    Q_INVOKABLE QVariantMap visionEnvironment() const;
+    // 为部署核验注册开放能力命名空间；核心 barcode/ocr 字段不可被覆盖。
+    Q_INVOKABLE void setRuntimeEnvironmentExtension(
+        const QString &name, const QVariantMap &values);
+    Q_INVOKABLE void clearRuntimeEnvironmentExtension(const QString &name);
+    Q_INVOKABLE QVariantMap runtimeEnvironmentExtensions() const;
     // 主线程只读镜像（结果图/判定/错误），ImageWindow 绑定它而不是工作线程引擎
     Q_INVOKABLE QObject *viewAt(int index) const;
     // 在脚本工作线程异步执行窗口脚本；日志前缀按窗口设置
     Q_INVOKABLE bool runWindowScript(int index, const QString &code);
+    // 在脚本工作线程异步执行，并向脚本注入一次性的上下文变量
+    Q_INVOKABLE bool runWindowScriptWithContext(int index, const QString &code,
+                                                const QVariantMap &context);
+    // 在脚本工作线程异步执行，并携带本次调用的关联信息原样返回。
+    Q_INVOKABLE bool runWindowScriptWithCorrelation(
+        int index, const QString &code, const QVariantMap &context,
+        const QVariantMap &correlation);
+    // 在脚本工作线程执行源码级调试；首次暂停后可继续、单步或修改运行时变量。
+    Q_INVOKABLE bool runWindowScriptWithDebug(
+        int index, const QString &code, const QVariantMap &context,
+        const QVariantList &breakpoints);
+    Q_INVOKABLE void continueWindowScriptDebug(int index);
+    Q_INVOKABLE void stepIntoWindowScriptDebug(int index);
+    Q_INVOKABLE void stepOverWindowScriptDebug(int index);
+    Q_INVOKABLE void stepOutWindowScriptDebug(int index);
+    Q_INVOKABLE void pauseWindowScriptDebug(int index);
+    Q_INVOKABLE void setWindowScriptDebugBreakpoints(
+        int index, const QVariantList &lines);
+    Q_INVOKABLE void setWindowScriptDebugVariable(
+        int index, const QString &name, const QString &jsonText);
+    // 在脚本线程执行语法检查，不执行用户代码。
+    Q_INVOKABLE bool validateWindowScript(int index, const QString &code);
+    // 在脚本线程执行全局生命周期钩子；钩子不存在时安静跳过。
+    Q_INVOKABLE bool runHook(int index, const QString &source,
+                             const QString &hookName, const QVariantMap &context);
     // 中断窗口脚本
     Q_INVOKABLE void stopWindowScript(int index);
+    // 在 QML 对象树销毁前停止并回收窗口脚本线程，避免析构阶段重入事件循环
+    Q_INVOKABLE void shutdownWindowScripts();
 
 signals:
     // 当脚本引擎数量发生变化时发出
@@ -135,11 +178,40 @@ signals:
     // 当生产数据存储发生变更时发出
     void productionStoreChanged();
     void motionManagerChanged();
+    void calibrationManagerChanged();
+    // 窗口脚本执行完成；index 为 -1 表示该引擎不在窗口脚本列表中。
+    void windowScriptFinished(int index, bool ok, const QVariant &result,
+                              const QString &error, const QString &verdict,
+                              const QString &resultImageUrl);
+    // 带调用关联信息的窗口脚本完成回调；旧 windowScriptFinished 仍照常发出。
+    void windowScriptFinishedWithContext(int index, bool ok,
+                                         const QVariant &result,
+                                         const QString &error,
+                                         const QString &verdict,
+                                         const QString &resultImageUrl,
+                                         const QVariantMap &correlation);
+    // 单次脚本执行的逐 API 耗时剖面；先于 windowScriptFinished 发出。
+    void windowScriptProfile(int index, const QVariantList &profile);
+    // 窗口脚本的实时输出和错误，供脚本控制台显示。
+    void windowScriptOutput(int index, const QString &message);
+    void windowScriptError(int index, const QString &message);
+    // 脚本执行后的全局变量快照。
+    void windowScriptVariables(int index, const QVariantMap &variables);
+    void windowScriptValidated(int index, const QVariantMap &result);
+    void windowScriptBreakpoint(int index, const QString &label);
+    void windowScriptDebugPaused(int index, int line, int column, int depth,
+                                 const QString &reason,
+                                 const QVariantMap &variables);
+    void windowScriptDebugResumed(int index, const QString &mode);
+    void windowScriptDebugVariableEdited(int index, const QString &name,
+                                         bool ok, const QString &error,
+                                         const QVariantMap &variables);
 
 private:
     // 统一的引擎构造与依赖注入（createEngine / createExecutionEngine 共用）
     AlgorithmScriptEngine *createEngineInternal(const QString &logPrefix,
-                                                bool registerInList);
+                                                bool registerInList,
+                                                bool offlineMode = false);
     // 算法管理器
     QObject *m_algoMgr{nullptr};
     // 连接管理器
@@ -155,6 +227,7 @@ private:
     // PostgreSQL 生产数据存储
     QObject *m_productionStore{nullptr};
     MotionManager *m_motionManager{nullptr};
+    QObject *m_calibrationManager{nullptr};
     QObject *m_stateMachineRunner{nullptr};
     QObject *m_inspectionResultStore{nullptr};
     // 管理的脚本引擎列表
@@ -163,6 +236,7 @@ private:
     QList<ScriptEngineView *> m_views;
     // 窗口脚本工作线程（懒创建，所有窗口脚本串行执行）
     QThread *m_windowThread{nullptr};
+    QVariantMap m_runtimeEnvironmentExtensions;
     // 创建/获取脚本工作线程
     void ensureWindowThread();
 };

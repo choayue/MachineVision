@@ -6,23 +6,25 @@ pragma ComponentBehavior: Bound
 Switch {
     id: root
 
-    implicitHeight: 30
-    spacing: 8
+    implicitHeight: 28
+    spacing: 7
     leftPadding: 0
     rightPadding: 0
     topPadding: 0
     bottomPadding: 0
     hoverEnabled: true
     focusPolicy: Qt.StrongFocus
+    Accessible.role: Accessible.CheckBox
+    Accessible.name: text
     font.family: Theme.fontFamily
     font.pixelSize: Theme.fontBody
 
     indicator: Rectangle {
         x: root.leftPadding
         y: (root.availableHeight - height) / 2
-        implicitWidth: 40
+        implicitWidth: 38
         implicitHeight: 22
-        radius: height / 2
+        radius: Theme.controlRadius
         color: !root.enabled ? Theme.surfaceMuted
                              : root.checked ? (root.hovered ? Theme.accentHover : Theme.accent)
                                             : (root.hovered ? Theme.controlHover : Theme.control)
@@ -31,30 +33,31 @@ Switch {
                     : root.hovered ? Theme.textSecondary : Theme.borderStrong
         opacity: root.enabled ? 1.0 : 0.55
 
-        Behavior on color { ColorAnimation { duration: Theme.durationFast } }
-        Behavior on border.color { ColorAnimation { duration: Theme.durationFast } }
+        Behavior on color { ColorAnimation { duration: Theme.motionFast } }
+        Behavior on border.color { ColorAnimation { duration: Theme.motionFast } }
 
         Rectangle {
             anchors.fill: parent
             anchors.margins: -(Theme.focusRingWidth + 1)
             radius: (height) / 2
             color: "transparent"
-            visible: root.activeFocus && root.enabled
+            visible: root.visualFocus && root.enabled
             border.width: Theme.focusRingWidth
             border.color: Theme.focusRingOuter
         }
 
         Rectangle {
-            width: 18
-            height: 18
-            radius: 9
-            y: 1.5
-            x: root.checked ? parent.width - width - 2 : 2
+            objectName: "switchKnob"
+            width: 16
+            height: 16
+            radius: 2
+            y: (parent.height - height) / 2
+            x: root.checked ? parent.width - width - 3 : 3
             color: root.checked ? Theme.textOnAccent
-                                : root.enabled ? Theme.textMuted : Theme.textMuted
+                                : Theme.textMuted
 
-            Behavior on x { NumberAnimation { duration: Theme.durationNormal; easing.type: Easing.OutCubic } }
-            Behavior on color { ColorAnimation { duration: Theme.durationFast } }
+            Behavior on x { NumberAnimation { duration: Theme.motionNormal; easing.type: Theme.easingEnter } }
+            Behavior on color { ColorAnimation { duration: Theme.motionFast } }
         }
     }
 

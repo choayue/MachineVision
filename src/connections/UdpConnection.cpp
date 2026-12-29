@@ -14,6 +14,9 @@ UdpConnection::UdpConnection(QObject *parent)
             quint16 senderPort = 0;
             m_socket->readDatagram(data.data(), data.size(), &sender, &senderPort);
             m_buffer.append(data);
+            constexpr int kMaxBuffer = 8 * 1024 * 1024;
+            if (m_buffer.size() > kMaxBuffer)
+                m_buffer.remove(0, m_buffer.size() - kMaxBuffer);
             emit receiveBufferChanged();
             emit datagramReceived(QString::fromUtf8(data), sender.toString(),
                                   int(senderPort));
@@ -31,6 +34,7 @@ void UdpConnection::setTargetIp(const QString &ip)
 
 void UdpConnection::setTargetPort(int port)
 {
+    port = qBound(1, port, 65535);
     if (m_targetPort == port)
         return;
     m_targetPort = port;
@@ -39,6 +43,7 @@ void UdpConnection::setTargetPort(int port)
 
 void UdpConnection::setLocalPort(int port)
 {
+    port = qBound(0, port, 65535);
     if (m_localPort == port)
         return;
     m_localPort = port;
@@ -81,8 +86,15 @@ bool UdpConnection::sendText(const QString &text)
 
 bool UdpConnection::sendHex(const QString &hex)
 {
-    const QByteArray data = QByteArray::fromHex(
-        hex.simplified().remove(QLatin1Char(' ')).toLatin1());
+    const QString cleaned = hex.simplified().remove(QLatin1Char(' '));
+    if (cleaned.size() % 2 != 0)
+        return false;
+    for (int i = 0; i < cleaned.size(); ++i) {
+        const char c = cleaned.at(i).toLatin1();
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+            return false;
+    }
+    const QByteArray data = QByteArray::fromHex(cleaned.toLatin1());
     return m_socket->writeDatagram(data, QHostAddress(m_targetIp),
                                    quint16(m_targetPort)) >= 0;
 }

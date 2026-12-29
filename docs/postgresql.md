@@ -1,5 +1,8 @@
 # PostgreSQL 生产数据
 
+项目字段、版本化记录模板、动态字段与多项目兼容原则见
+[面向多项目的生产数据通用记录模型](production-record-model.md)。
+
 ## 下载与选择
 
 macOS 推荐安装 [Postgres.app](https://postgresapp.com/downloads.html)，启动后
@@ -67,11 +70,27 @@ MACHINEVISION_STATION_NAME
 不允许覆盖这些值。`MACHINEVISION_DB_ENABLED` 接受 `1`、`true`、`yes`、
 `on`，其他值视为关闭。
 
+## 真实集成测试
+
+`PostgresIntegrationTest` 默认跳过；配置一个可清理的测试库后可验证真实连接、
+生产记录往返，以及隔离临时库中的 v2→v3 质量规格镜像迁移：
+
+```bash
+MACHINEVISION_TEST_DATABASE_URL='postgresql://user:password@127.0.0.1:5432/mv_test' \
+  ./build/machinevisionTests PostgresIntegrationTest
+```
+
+测试账号需要 `CREATEDB` 权限：迁移用例会创建并清理临时数据库，不在连接 URL
+指向的库上执行 schema 降级；基础往返用例会在该测试库写入唯一 ID 记录并清理。
+没有 `CREATEDB` 权限时迁移用例会明确跳过。不要将生产数据库填入该环境变量。
+
 ## 数据表
 
 - `mv_production_runs`：一次阵列扫描或生产批次，包含配方、产品料号、开始和
   结束时间、总数、OK/NG 数量以及是否中止。
 - `mv_inspections`：单个阵列点位的坐标、判定、错误、图像路径和扩展 JSON。
+  `payload.items` 保存脚本 `addInspectionItem()` 写入的名称、值、单位和 OK/NG，
+  数据查询页据此显示点位明细和趋势/SPC。
 - `mv_logs`：所有 `info`、`warning`、`error`、`critical` 日志。
 - `mv_errors`：由 `error` 和 `critical` 日志自动生成的错误记录。
 
@@ -111,3 +130,18 @@ recordProduction({
 MACHINEVISION_TEST_DATABASE_URL='postgresql://machinevision:password@127.0.0.1:5432/machinevision' \
 ctest --test-dir build -R postgres_integration_test --output-on-failure
 ```
+
+## 数据查询
+
+“数据查询”页提供只读分页查询：
+
+- 数据集：检测结果、生产批次、日志、错误。
+- 时间过滤：起止时间格式 `yyyy-MM-dd HH:mm:ss`，可留空；支持今天/近7天/清空。
+- 排序：按当前数据集的字段白名单选择字段与升/降序。
+- 分页：每页 20/50/100/200，上一页/下一页。
+- 后端使用参数绑定过滤时间，表名与排序字段均走白名单，不接受任意 SQL。
+- “趋势 / SPC”视图读取最近 300 条符合时间过滤的检测结果，可选择 X/Y/Z 或
+  任意数值型检测项，显示均值、标准差、极值、极差和 ±3σ 控制限。
+- 检测结果表格支持选中点位查看全部检测项，并可从 `image_path` 打开历史图像。
+
+真实 PostgreSQL 查询集成测试需要设置 `MACHINEVISION_TEST_DATABASE_URL`；未设置时测试会跳过。

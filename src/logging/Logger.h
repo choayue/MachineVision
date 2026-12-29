@@ -74,8 +74,6 @@ public slots:
 signals:
     // 当日志文本内容增加（或清空）时发出此信号
     void textChanged();
-    // 每当有新的日志消息追加时发出此信号，携带新消息内容
-    void newLog(const QString &msg);
     // 结构化日志，供 PostgreSQL 持久化使用
     void entryLogged(const QString &timestamp, const QString &level,
                      const QString &source, const QString &message);

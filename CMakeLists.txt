@@ -5,14 +5,18 @@ project(MachineVision VERSION 0.1 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Quick QuickControls2 QuickDialogs2 SerialBus SerialPort Sql Network WebSockets)
+find_package(Qt6 6.8 REQUIRED COMPONENTS Quick QuickControls2 QuickDialogs2 SerialBus SerialPort Sql Network WebSockets Concurrent)
+find_package(Qt6 QUIET COMPONENTS QmlPrivate)
 
 qt_standard_project_setup(REQUIRES 6.8)
 
 include(cmake/IndustrialProtocols.cmake)
+include(cmake/VisionCodecs.cmake)
 include(cmake/Modules.cmake)
 include(cmake/HikCameraPlugin.cmake)
 include(cmake/AravisCameraPlugin.cmake)
+include(cmake/ExampleAlgorithmPlugin.cmake)
+include(cmake/ExampleConnectionPlugin.cmake)
 include(cmake/Application.cmake)
 include(cmake/Deployment.cmake)
 # 测试与设备模拟器源码不提交；对应目录/配置缺失时自动跳过，保证干净 clone 可构建

@@ -3,6 +3,7 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QSslError>
 #include <QTimer>
 #include <QUrl>
 
@@ -14,12 +15,22 @@ HttpConnection::HttpConnection(QObject *parent)
                      [this](QNetworkReply *reply) {
         const int status = reply->attribute(
             QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        const QByteArray body = reply->readAll();
-        if (status > 0 && reply->error() == QNetworkReply::NoError)
+        if (reply->error() == QNetworkReply::NoError && status > 0) {
+            const QByteArray body = reply->readAll();
             emit responseReceived(status, QString::fromUtf8(body));
-        else
+        } else {
             emit operationFailed(reply->errorString());
+        }
         reply->deleteLater();
+    });
+    // 显式处理 SSL 错误（不忽略证书校验，保持安全默认），避免握手失败无提示
+    QObject::connect(m_network, &QNetworkAccessManager::sslErrors, this,
+                     [this](QNetworkReply *, const QList<QSslError> &errors) {
+        QStringList messages;
+        for (const QSslError &error : errors)
+            messages << error.errorString();
+        setStatusText(QStringLiteral("SSL 错误：%1").arg(messages.join(QStringLiteral("; "))));
+        emit operationFailed(m_statusText);
     });
 }
 

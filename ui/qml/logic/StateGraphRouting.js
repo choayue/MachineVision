@@ -4,10 +4,10 @@
 // 返回 { orientation, points, drag }，drag 是中间可拖动的线段矩形，
 // 用于在画布上提供"拖动连线调整布局"的交互。
 //
-// nodeWidth/nodeHeight 与 StateNode 的尺寸一致（184x82）。
+// nodeWidth/nodeHeight 与 StateNode 的尺寸一致（196x90）。
 
-var nodeWidth = 184
-var nodeHeight = 82
+var nodeWidth = 196
+var nodeHeight = 90
 
 function centerOf(nodeX, nodeY) {
     return { x: nodeX + nodeWidth / 2, y: nodeY + nodeHeight / 2 }
@@ -16,7 +16,8 @@ function centerOf(nodeX, nodeY) {
 // 自环：从右侧绕出再回到顶部
 function selfLoop(nodeX, nodeY, offset) {
     var right = nodeX + nodeWidth
-    var loopWidth = Math.max(36, 48 + Math.abs(offset))
+    // 用带符号 offset：负 offset 收窄环宽，使自环手柄拖动方向与鼠标一致
+    var loopWidth = Math.max(36, 48 + offset)
     var top = nodeY - 34 - Math.max(0, offset * 0.25)
     var points = [
         { x: right, y: nodeY + nodeHeight * 0.35 },

@@ -3,6 +3,7 @@
 #include "HikCameraDevice.h"
 
 #include <QFileInfo>
+#include <QThread>
 
 #ifdef MACHINEVISION_HAS_HIK_MVS_SDK
 #include "MvCameraControl.h"
@@ -53,16 +54,30 @@ HikCameraPlugin::HikCameraPlugin(QObject *parent)
 
 QVariantMap HikCameraPlugin::metadata() const
 {
+    const QVariantList pixelFormats{
+        QVariantMap{{QStringLiteral("display"), QStringLiteral("Mono8")},
+                    {QStringLiteral("value"), QStringLiteral("Mono8")}},
+        QVariantMap{{QStringLiteral("display"), QStringLiteral("RGB8")},
+                    {QStringLiteral("value"), QStringLiteral("RGB8")}},
+        QVariantMap{{QStringLiteral("display"), QStringLiteral("BGR8")},
+                    {QStringLiteral("value"), QStringLiteral("BGR8")}}
+    };
 #ifdef MACHINEVISION_HAS_HIK_MVS_SDK
     return {
         {QStringLiteral("apiVersion"), 1},
         {QStringLiteral("sdkConfigured"), true},
+        {QStringLiteral("pixelFormats"), pixelFormats},
+        {QStringLiteral("parameterSchema"),
+         HikCameraDevice::parameterSchemaDefinition()},
         {QStringLiteral("status"), QStringLiteral("Hikrobot MVS SDK configured")}
     };
 #else
     return {
         {QStringLiteral("apiVersion"), 1},
         {QStringLiteral("sdkConfigured"), false},
+        {QStringLiteral("pixelFormats"), pixelFormats},
+        {QStringLiteral("parameterSchema"),
+         HikCameraDevice::parameterSchemaDefinition()},
         {QStringLiteral("status"),
          QStringLiteral("Hikrobot MVS SDK is not configured. Set HIK_MVS_ROOT before building.")}
     };
@@ -132,7 +147,12 @@ void HikCameraPlugin::destroyCamera(QObject *camera)
     if (!hikCamera)
         return;
     hikCamera->disconnect();
-    hikCamera->deleteLater();
+    // 插件热重载会立即卸载共享库；相机若属于当前线程必须同步销毁，
+    // 否则延迟删除会在库卸载后执行到插件内的元对象/析构代码。
+    if (hikCamera->thread() == QThread::currentThread())
+        delete hikCamera;
+    else
+        hikCamera->deleteLater();
 }
 
 QString HikCameraPlugin::lastError() const

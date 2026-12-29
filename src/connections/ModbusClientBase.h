@@ -6,6 +6,8 @@
 
 #include <QVariantList>
 #include <QModbusClient>
+#include <QTimer>
+#include <QElapsedTimer>
 
 #include "AbstractConnection.h"
 
@@ -23,6 +25,13 @@ class ModbusClientBase : public AbstractConnection
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
     // Modbus 从站 ID
     Q_PROPERTY(int slaveId READ slaveId WRITE setSlaveId NOTIFY slaveIdChanged)
+    // 断线后按指数退避自动重连
+    Q_PROPERTY(bool autoReconnect READ autoReconnect WRITE setAutoReconnect
+               NOTIFY autoReconnectChanged)
+    // 累计自动重连成功次数
+    Q_PROPERTY(int reconnectCount READ reconnectCount NOTIFY reconnectCountChanged)
+    // 最近一次 IO 往返时延（毫秒），供连接健康度展示
+    Q_PROPERTY(int latencyMs READ latencyMs NOTIFY latencyMsChanged)
 
 public:
     explicit ModbusClientBase(QObject *parent = nullptr);
@@ -34,6 +43,11 @@ public:
 
     int slaveId() const { return m_slaveId; }
     void setSlaveId(int id);
+
+    bool autoReconnect() const { return m_autoReconnect; }
+    void setAutoReconnect(bool enabled);
+    int reconnectCount() const { return m_reconnectCount; }
+    int latencyMs() const { return m_latencyMs; }
 
     // 发起连接（异步，结果通过 connected/statusText 反馈）
     void connect() override;
@@ -60,6 +74,9 @@ public:
 signals:
     void slaveIdChanged();
     void busyChanged();
+    void autoReconnectChanged();
+    void reconnectCountChanged();
+    void latencyMsChanged();
     // 读取成功：从 address 开始的寄存器值
     void registersRead(int address, const QVariantList &values);
     void inputRegistersRead(int address, const QVariantList &values);
@@ -82,6 +99,8 @@ private:
     void setConnected(bool connected);
     void setStatusText(const QString &text);
     void setBusy(bool busy);
+    void scheduleReconnect();
+    void setLatencyMs(int ms);
     void attachDeviceSignals();
     bool readyForIo(QString *error) const;
     QModbusReply *startRead(int address, int count);
@@ -94,6 +113,14 @@ private:
     bool m_connected{false};
     bool m_busy{false};
     QString m_statusText{QStringLiteral("未连接")};
+    QTimer *m_reconnectTimer{nullptr};
+    QElapsedTimer m_ioTimer;
+    int m_reconnectDelayMs{1000};
+    int m_reconnectCount{0};
+    int m_latencyMs{0};
+    bool m_autoReconnect{false};
+    bool m_manualDisconnect{false};
+    bool m_pendingReconnect{false};
 };
 
 #endif // MODBUSCLIENTBASE_H

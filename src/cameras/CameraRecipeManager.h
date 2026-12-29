@@ -29,6 +29,12 @@ public:
                                    const QVariantMap &payload);
     Q_INVOKABLE QVariantMap loadRecipe(const QString &id);
     Q_INVOKABLE bool deleteRecipe(const QString &id);
+    Q_INVOKABLE QVariantMap compatibility(const QVariantMap &recipe,
+                                          const QVariantMap &cameraInfo) const;
+    Q_INVOKABLE QVariantMap migrationPlan(const QVariantMap &recipe,
+                                          const QVariantMap &cameraInfo) const;
+    Q_INVOKABLE QVariantMap migrateParameters(const QVariantMap &recipe,
+                                              const QVariantMap &cameraInfo) const;
 
 signals:
     void recipesChanged();

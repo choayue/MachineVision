@@ -61,12 +61,14 @@ Item {
     }
 
     RotationAnimator on rotation {
-        running: root.indeterminate && root.visible
+        running: root.indeterminate && root.visible && Theme.motionEnabled
         from: 0
         to: 360
-        duration: 1200
+        // 约 900ms/圈，随 motionScale 缩放；关闭动效时停转并回到静态角。
+        duration: Theme.motionSlow * 3
         loops: Animation.Infinite
+        onRunningChanged: if (!running) root.rotation = 0
     }
 
-    Behavior on ringColor { ColorAnimation { duration: Theme.durationFast } }
+    Behavior on ringColor { ColorAnimation { duration: Theme.motionFast } }
 }

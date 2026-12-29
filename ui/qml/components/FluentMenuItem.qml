@@ -9,9 +9,9 @@ MenuItem {
 
     property string iconName: ""
 
-    implicitHeight: 34
-    leftPadding: 10
-    rightPadding: 10
+    implicitHeight: 36
+    leftPadding: 12
+    rightPadding: 12
     hoverEnabled: true
 
     contentItem: RowLayout {
@@ -20,33 +20,41 @@ MenuItem {
         FluentIcon {
             visible: root.iconName !== ""
             name: root.iconName
-            color: Theme.textSecondary
+            color: root.enabled ? (root.highlighted ? Theme.textPrimary : Theme.textSecondary)
+                               : Theme.textMuted
             Layout.preferredWidth: 14
             Layout.preferredHeight: 14
+
+            Behavior on color { ColorAnimation { duration: Theme.motionFast } }
         }
 
         Text {
             Layout.fillWidth: true
             text: root.text
-            color: Theme.textPrimary
+            color: root.enabled ? Theme.textPrimary : Theme.textMuted
+            font.weight: root.highlighted ? Font.Medium : Font.Normal
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontBody
             verticalAlignment: Text.AlignVCenter
             elide: Text.ElideRight
+
+            Behavior on font.weight { NumberAnimation { duration: Theme.motionFast } }
         }
     }
 
     background: Rectangle {
-        radius: 3
+        radius: Theme.controlRadius
         color: root.highlighted ? Theme.selection
                                 : root.hovered ? Theme.hover : "transparent"
-    
+
+        Behavior on color { ColorAnimation { duration: Theme.motionFast } }
+
         Rectangle {
             anchors.fill: parent
             anchors.margins: -1
-            radius: 4
+            radius: Theme.controlRadius + 1
             color: "transparent"
-            visible: root.activeFocus
+            visible: root.visualFocus
             border.width: Theme.focusRingWidth
             border.color: Theme.focusRingOuter
         }

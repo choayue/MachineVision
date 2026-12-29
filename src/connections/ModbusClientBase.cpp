@@ -3,6 +3,7 @@
 
 #include <QEventLoop>
 #include <QModbusReply>
+#include <QPointer>
 #include <QTimer>
 
 namespace {
@@ -30,6 +31,11 @@ bool waitForReply(QModbusReply *reply, int timeoutMs)
 ModbusClientBase::ModbusClientBase(QObject *parent)
     : AbstractConnection(parent)
 {
+    m_reconnectTimer = new QTimer(this);
+    m_reconnectTimer->setSingleShot(true);
+    QObject::connect(m_reconnectTimer, &QTimer::timeout, this, [this]() {
+        connect();
+    });
 }
 
 ModbusClientBase::~ModbusClientBase()
@@ -68,6 +74,13 @@ void ModbusClientBase::attachDeviceSignals()
             setBusy(false);
             setConnected(true);
             setStatusText(QStringLiteral("已连接"));
+            m_reconnectTimer->stop();
+            m_reconnectDelayMs = 1000;   // 成功后重置退避
+            if (m_pendingReconnect) {
+                m_pendingReconnect = false;
+                ++m_reconnectCount;
+                emit reconnectCountChanged();
+            }
             break;
         case QModbusDevice::ConnectingState:
             setBusy(true);
@@ -85,6 +98,9 @@ void ModbusClientBase::attachDeviceSignals()
                 setStatusText(m_device->errorString());
             else
                 setStatusText(QStringLiteral("未连接"));
+            // 非手动断开且启用自动重连时按退避重连
+            if (!m_manualDisconnect && m_autoReconnect)
+                scheduleReconnect();
             break;
         default:
             break;
@@ -100,6 +116,7 @@ void ModbusClientBase::attachDeviceSignals()
 
 void ModbusClientBase::connect()
 {
+    m_manualDisconnect = false;
     if (!m_device) {
         setStatusText(QStringLiteral("连接设备未初始化"));
         emit operationFailed(m_statusText);
@@ -130,11 +147,17 @@ void ModbusClientBase::connect()
                           ? QStringLiteral("连接失败")
                           : m_device->errorString());
         emit operationFailed(m_statusText);
+        if (m_autoReconnect)
+            scheduleReconnect();
     }
 }
 
 void ModbusClientBase::disconnect()
 {
+    m_manualDisconnect = true;
+    m_reconnectTimer->stop();
+    m_reconnectDelayMs = 1000;
+    m_pendingReconnect = false;
     setConnected(false);
 
     if (!m_device || m_device->state() == QModbusDevice::UnconnectedState) {
@@ -146,6 +169,36 @@ void ModbusClientBase::disconnect()
     setBusy(true);
     setStatusText(QStringLiteral("正在断开"));
     m_device->disconnectDevice();
+}
+
+void ModbusClientBase::setAutoReconnect(bool enabled)
+{
+    if (m_autoReconnect == enabled)
+        return;
+    m_autoReconnect = enabled;
+    if (!enabled) {
+        m_reconnectTimer->stop();
+        m_pendingReconnect = false;
+    }
+    emit autoReconnectChanged();
+}
+
+void ModbusClientBase::scheduleReconnect()
+{
+    if (!m_autoReconnect || m_manualDisconnect)
+        return;
+    m_pendingReconnect = true;
+    setStatusText(QStringLiteral("连接断开，%1 秒后自动重连").arg(m_reconnectDelayMs / 1000));
+    m_reconnectTimer->start(m_reconnectDelayMs);
+    m_reconnectDelayMs = qMin(m_reconnectDelayMs * 2, 30000);   // 指数退避，上限 30s
+}
+
+void ModbusClientBase::setLatencyMs(int ms)
+{
+    if (m_latencyMs == ms)
+        return;
+    m_latencyMs = ms;
+    emit latencyMsChanged();
 }
 
 bool ModbusClientBase::readyForIo(QString *error) const
@@ -165,9 +218,13 @@ QModbusReply *ModbusClientBase::startRead(int address, int count)
 QModbusReply *ModbusClientBase::startRead(QModbusDataUnit::RegisterType type,
                                           int address, int count)
 {
-    if (!m_device || address < 0 || count <= 0)
+    // Modbus PDU 上限：寄存器表 125，线圈/离散输入 2000；避免 quint16 截断回绕
+    const int maxCount = (type == QModbusDataUnit::HoldingRegisters
+                          || type == QModbusDataUnit::InputRegisters) ? 125 : 2000;
+    if (!m_device || address < 0 || count <= 0 || count > maxCount)
         return nullptr;
     const QModbusDataUnit unit(type, address, static_cast<quint16>(count));
+    m_ioTimer.restart();
     return m_device->sendReadRequest(unit, m_slaveId);
 }
 
@@ -190,6 +247,7 @@ void ModbusClientBase::readUnit(QModbusDataUnit::RegisterType type, int address,
     }
     auto finish = [this, reply, address, type]() {
         if (reply->error() == QModbusDevice::NoError) {
+            setLatencyMs(int(m_ioTimer.elapsed()));
             const QModbusDataUnit values = reply->result();
             QVariantList list;
             list.reserve(values.valueCount());
@@ -353,7 +411,7 @@ QVariant ModbusClientBase::readRegisters(int address, int count)
         emit operationFailed(QStringLiteral("未连接，无法读取寄存器"));
         return values;
     }
-    if (address < 0 || count <= 0) {
+    if (address < 0 || count <= 0 || count > 125) {
         emit operationFailed(QStringLiteral("寄存器地址或数量无效"));
         return values;
     }
@@ -364,7 +422,13 @@ QVariant ModbusClientBase::readRegisters(int address, int count)
         return values;
     }
 
-    if (!waitForReply(reply, 2000)) {
+    // 等待预算覆盖设备 timeout×(retries+1)，否则重试成功也被判超时
+    const int budget = m_device->timeout() * (m_device->numberOfRetries() + 1) + 500;
+    QPointer<ModbusClientBase> self(this);
+    const bool finished = waitForReply(reply, budget);
+    if (!self)
+        return values;   // 嵌套事件循环中对象已被销毁，reply 随之销毁，不可再访问
+    if (!finished) {
         emit operationFailed(QStringLiteral("读取寄存器超时"));
         reply->deleteLater();
         return values;
@@ -373,6 +437,7 @@ QVariant ModbusClientBase::readRegisters(int address, int count)
     if (reply->error() != QModbusDevice::NoError) {
         emit operationFailed(reply->errorString());
     } else {
+        setLatencyMs(int(m_ioTimer.elapsed()));
         const QModbusDataUnit result = reply->result();
         values.reserve(result.valueCount());
         for (uint i = 0; i < result.valueCount(); ++i)
@@ -413,7 +478,12 @@ void ModbusClientBase::writeRegisters(int address, const QVariantList &values)
         return;
     }
 
-    if (!waitForReply(reply, 2000)) {
+    const int budget = m_device->timeout() * (m_device->numberOfRetries() + 1) + 500;
+    QPointer<ModbusClientBase> self(this);
+    const bool finished = waitForReply(reply, budget);
+    if (!self)
+        return;
+    if (!finished) {
         emit operationFailed(QStringLiteral("写入寄存器超时"));
         reply->deleteLater();
         return;

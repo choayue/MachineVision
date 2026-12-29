@@ -39,11 +39,14 @@ public:
     void setDeviceId(const QString &deviceId);
     void setConfig(const QVariantMap &config);
     Q_INVOKABLE QVariantMap parameterValues() const;
+    Q_INVOKABLE QVariantMap parameterSchema() const;
     Q_INVOKABLE QVariantMap applyParameters(const QVariantMap &parameters);
+    static QVariantMap parameterSchemaDefinition();
 
     Q_INVOKABLE void connect();
     Q_INVOKABLE void disconnect();
     Q_INVOKABLE QVariant capture();
+    Q_INVOKABLE QVariant grabFrame();
 
 signals:
     void nameChanged();
@@ -53,6 +56,7 @@ signals:
     void dimensionsChanged();
 
 private:
+    QVariant captureInternal(bool persist);
     void setConnected(bool value);
     void setStatusText(const QString &text);
     bool openCamera(QString *error);
@@ -88,6 +92,7 @@ private:
     double m_exposureTimeUs{-1.0};
     double m_gain{-1.0};
     double m_frameRate{-1.0};
+    QVariantMap m_extraParameters;
     ArvCamera *m_camera{nullptr};
 };
 

@@ -193,7 +193,7 @@ function validateMachine(stateModel, transitionModel, initialId) {
 
 // 把模型导出为状态机文档（写入 JSON 文件 / 交给 Runner）
 function machineDocument(stateModel, transitionModel, machineName, initialId, ioBindings,
-                         ioOutputs) {
+                         ioOutputs, controlActions, cyclePolicy) {
         var states = []
         for (var i = 0; i < stateModel.count; ++i) {
             var state = stateModel.get(i)
@@ -213,6 +213,9 @@ function machineDocument(stateModel, transitionModel, machineName, initialId, io
                 parallel: state.parallel === true,
                 timeoutMs: Number(state.timeoutMs || 0),
                 timeoutEvent: state.timeoutEvent || "",
+                windowScriptIndex: Number(state.windowScriptIndex === undefined
+                                          ? -1 : state.windowScriptIndex),
+                windowScriptDoneEvent: state.windowScriptDoneEvent || "inspected",
                 arrayScan: {
                     enabled: state.arrayEnabled,
                     startX: state.arrayStartX,
@@ -248,15 +251,20 @@ function machineDocument(stateModel, transitionModel, machineName, initialId, io
                 routeOffset: Number(transition.routeOffset || 0)
             })
         }
-        return {
-            version: 6,
+        var document = {
+            version: 7,
             name: machineName,
             initialState: initialId,
             states: states,
             transitions: transitions,
             ioSignals: ioBindings,
-            ioOutputs: ioOutputs || []
+            ioOutputs: ioOutputs || [],
+            controlActions: controlActions || {}
         }
+        if (cyclePolicy && typeof cyclePolicy === "object"
+                && Object.keys(cyclePolicy).length > 0)
+            document.cycle = cyclePolicy
+        return document
 }
 
 // 把文档写回页面模型；只接受当前 schema 字段
@@ -288,6 +296,9 @@ function applyMachineDocument(page, document) {
             var scanCountZ = Math.max(1, Number(numberOr(scan.countZ, 1)))
             var scanPoints = scan.points || []
             var scanLinks = scan.links || []
+            var scanCaptureAction = scan.captureAction
+            if (scanCaptureAction === undefined || scanCaptureAction === null)
+                scanCaptureAction = page.defaultArrayCaptureAction()
             page.stateModelRef.append({
                 stateId: state.id || ("state" + (i + 1)),
                 title: state.title || state.name || ("状态 " + (i + 1)),
@@ -300,6 +311,8 @@ function applyMachineDocument(page, document) {
                 parallel: state.parallel === true,
                 timeoutMs: numberOr(state.timeoutMs, 0),
                 timeoutEvent: state.timeoutEvent || "",
+                windowScriptIndex: numberOr(state.windowScriptIndex, -1),
+                windowScriptDoneEvent: state.windowScriptDoneEvent || "inspected",
                 arrayEnabled: scan.enabled === true,
                 arrayStartX: scanStartX,
                 arrayStartY: scanStartY,
@@ -315,7 +328,7 @@ function applyMachineDocument(page, document) {
                 arrayLinksJson: JSON.stringify(scanLinks),
                 arraySettleMs: Math.max(0, Number(scan.settleMs !== undefined ? scan.settleMs : 150)),
                 arrayMoveAction: scan.moveAction || "",
-                arrayCaptureAction: scan.captureAction || "capture(\"camera1\")",
+                arrayCaptureAction: String(scanCaptureAction),
                 arrayFailurePolicy: scan.failurePolicy || "continue",
                 arrayImagePrefix: scan.imagePrefix || "capture"
             })
@@ -350,118 +363,13 @@ function applyMachineDocument(page, document) {
         page.selectedTransitionId = ""
         page.ioBindings = machineIoBindings
         page.ioOutputs = machineIoOutputs
+        page.controlActions = document.controlActions || {}
+        page.cyclePolicy = document.cycle && typeof document.cycle === "object"
+                ? document.cycle : ({})
         if (page.ioRouter)
             page.ioRouter.setBindings(page.ioBindings)
         page.dirty = false
         page.revision += 1
         page.synchronizeRunner()
         return true
-}
-
-// 默认状态机 = 完整最小示例：IO 启动 → 单轴移动到拍照位 → 采图 → 灰度均值 →
-// Modbus TCP 回传 OK/NG → 轴回原点 → 等待下一次启动。
-// 与 examples/simple-inspect/machine.json 等价，首次运行用它作为默认配置。
-function defaultInspectAction(name) {
-    var actions = {
-        wait: [
-        "var lastOk = getResult(\"inspectionOk\") === true",
-        "var lastMean = Number(getResult(\"grayMean\"))",
-        "setResult(\"inspectionOk\", false)",
-        "if (lastMean >= 0 && getResult(\"grayMean\") !== undefined) {",
-        "    setStatus(\"等待启动按钮 · 上次灰度均值: \" + lastMean.toFixed(2)",
-        "              + (lastOk ? \" OK\" : \" NG\"))",
-        "} else {",
-        "    setStatus(\"等待启动按钮\")",
-        "}",
-        "log(\"等待启动按钮：IO start（modbus1 寄存器 0 bit0）或状态机页发送事件 start\")",
-        ].join("\n"),
-        move: [
-        "moveToPoint(\"photo\")",
-        "setResult(\"photoPosition\", motionPositions()[\"X\"])",
-        "log(\"拍照位 X: \" + motionPositions()[\"X\"])",
-        "raiseEvent(\"moved\")",
-        ].join("\n"),
-        inspect: [
-        "var image = capture(\"camera1\")",
-        "if (!image || image.data === undefined) {",
-        "    setResult(\"grayMean\", -1)",
-        "    setResult(\"inspectionOk\", false)",
-        "    setVerdict(\"ng\")",
-        "    setStatus(\"采图失败 · NG\")",
-        "} else {",
-        "    var data = image.data",
-        "    var pixelCount = image.width * image.height",
-        "    var sum = 0",
-        "    for (var i = 0; i < data.length; i += 4)",
-        "        sum += data[i] * 0.299 + data[i + 1] * 0.587 + data[i + 2] * 0.114",
-        "    var grayMean = pixelCount > 0 ? sum / pixelCount : 0",
-        "    var ok = grayMean > 20",
-        "    setResult(\"grayMean\", grayMean)",
-        "    setResult(\"inspectionOk\", ok)",
-        "    setResult(\"imageWidth\", image.width)",
-        "    setResult(\"imageHeight\", image.height)",
-        "    setVerdict(ok ? \"ok\" : \"ng\")",
-        "    setStatus(\"灰度均值: \" + grayMean.toFixed(2) + (ok ? \" · OK\" : \" · NG\"))",
-        "    log(\"灰度均值: \" + grayMean.toFixed(2) + (ok ? \" · OK\" : \" · NG\"))",
-        "}",
-        "raiseEvent(\"inspected\")",
-        ].join("\n"),
-        report: [
-        "var ok = getResult(\"inspectionOk\") === true",
-        "var mean = Number(getResult(\"grayMean\"))",
-        "if (mean < 0) mean = 0",
-        "// Modbus TCP 回传：400 = 判定（1 OK / 0 NG），401 = 灰度均值（取整）",
-        "writeRegs(\"modbus1\", 400, [ok ? 1 : 0, Math.round(mean)])",
-        "setResult(\"reportedVerdict\", ok ? \"ok\" : \"ng\")",
-        "setStatus(\"结果已回传 modbus1[400]=\" + (ok ? 1 : 0) + \" [401]=\" + Math.round(mean))",
-        "log(\"结果已回传 modbus1[400]=\" + (ok ? 1 : 0) + \" [401]=\" + Math.round(mean))",
-        "raiseEvent(\"reported\")",
-        ].join("\n"),
-        home: [
-        "moveToPoint(\"home\")",
-        "setResult(\"homePosition\", motionPositions()[\"X\"])",
-        "log(\"回原点 X: \" + motionPositions()[\"X\"])",
-        "raiseEvent(\"homed\")",
-        ].join("\n"),
-    }
-    return actions[name] || ""
-}
-
-function defaultSimpleInspectDocument() {
-    return {
-        version: 6,
-        name: "单轴取图检测（IO 启动 + Modbus 回传）",
-        initialState: "wait",
-        states: [
-            { id: "wait", title: "等待启动", x: 80, y: 80, entryAction: defaultInspectAction("wait"), exitAction: "" },
-            { id: "move", title: "前往拍照位", x: 340, y: 80, entryAction: defaultInspectAction("move"), exitAction: "" },
-            { id: "inspect", title: "拍照检测", x: 600, y: 80, entryAction: defaultInspectAction("inspect"), exitAction: "" },
-            { id: "report", title: "回传结果", x: 860, y: 80, entryAction: defaultInspectAction("report"), exitAction: "" },
-            { id: "home", title: "返回原点", x: 340, y: 300, entryAction: defaultInspectAction("home"), exitAction: "" }
-        ],
-        transitions: [
-            { id: "transition1", from: "wait", to: "move", event: "start", condition: "", action: "", routeOffset: 0 },
-            { id: "transition2", from: "move", to: "inspect", event: "moved", condition: "", action: "", routeOffset: 0 },
-            { id: "transition3", from: "inspect", to: "report", event: "inspected", condition: "", action: "", routeOffset: 0 },
-            { id: "transition4", from: "report", to: "home", event: "reported", condition: "", action: "", routeOffset: 0 },
-            { id: "transition5", from: "home", to: "wait", event: "homed", condition: "", action: "", routeOffset: 0 },
-        ],
-        ioSignals: [
-            {
-                id: "start_button", name: "启动按钮", connection: "modbus1",
-                semantic: "start", eventName: "start", address: 0, bit: 0,
-                activeHigh: true, enabled: true, autoResume: true, autoReset: true
-            },
-            {
-                id: "stop_button", name: "停止按钮", connection: "modbus1",
-                semantic: "pause", eventName: "", address: 1, bit: 0,
-                activeHigh: true, enabled: true, autoResume: false, autoReset: true
-            },
-            {
-                id: "run_button", name: "运行按钮", connection: "modbus1",
-                semantic: "resume", eventName: "", address: 2, bit: 0,
-                activeHigh: true, enabled: true, autoResume: true, autoReset: true
-            }
-        ]
-    }
 }

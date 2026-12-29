@@ -7,9 +7,11 @@
 #include <QDir>
 #include <QDateTime>
 #include <QFont>
+#include <QSet>
 #include <QThread>
 
 #include <algorithm>
+#include <utility>
 
 namespace {
 int intValue(const QVariantMap &values, const QString &key, int fallback)
@@ -28,8 +30,18 @@ double doubleValue(const QVariantMap &values, const QString &key, double fallbac
 }
 
 SimulatedCamera::SimulatedCamera(QObject *parent)
-    : AbstractConnection(parent)
+    : QObject(parent)
 {
+}
+
+QString SimulatedCamera::name() const { return m_name; }
+
+void SimulatedCamera::setName(const QString &name)
+{
+    if (m_name == name)
+        return;
+    m_name = name;
+    emit nameChanged();
 }
 
 // 获取图像宽度
@@ -83,6 +95,13 @@ QVariant SimulatedCamera::capture()
     return QVariant::fromValue(img);
 }
 
+QVariant SimulatedCamera::grabFrame()
+{
+    if (m_captureDelayMs > 0)
+        QThread::msleep(static_cast<unsigned long>(m_captureDelayMs));
+    return QVariant::fromValue(generateTestPattern());
+}
+
 void SimulatedCamera::setConfig(const QVariantMap &config)
 {
     applyParameters(config);
@@ -90,7 +109,7 @@ void SimulatedCamera::setConfig(const QVariantMap &config)
 
 QVariantMap SimulatedCamera::parameterValues() const
 {
-    return {
+    QVariantMap values{
         {QStringLiteral("exposureTimeUs"), m_exposureTimeUs},
         {QStringLiteral("gain"), m_gain},
         {QStringLiteral("frameRate"), m_frameRate},
@@ -103,16 +122,197 @@ QVariantMap SimulatedCamera::parameterValues() const
         {QStringLiteral("timeoutMs"), m_captureTimeoutMs},
         {QStringLiteral("captureDelayMs"), m_captureDelayMs}
     };
+    for (auto it = m_extraParameters.constBegin();
+         it != m_extraParameters.constEnd(); ++it) {
+        values.insert(it.key(), it.value());
+    }
+    return values;
+}
+
+QVariantMap SimulatedCamera::parameterSchema() const
+{
+    if (!m_parameterSchemaEnabled)
+        return {};
+    if (m_hasParameterSchemaOverride)
+        return m_parameterSchemaOverride;
+    return {
+        {QStringLiteral("schemaVersion"), 1},
+        {QStringLiteral("id"), QStringLiteral("test.simulator.camera")},
+        {QStringLiteral("revision"), 1},
+        {QStringLiteral("groups"), QVariantList{
+             QVariantMap{{QStringLiteral("id"), QStringLiteral("exposure")},
+                         {QStringLiteral("label"), QStringLiteral("曝光与增益")},
+                         {QStringLiteral("order"), 10}},
+             QVariantMap{{QStringLiteral("id"), QStringLiteral("image")},
+                         {QStringLiteral("label"), QStringLiteral("图像")},
+                         {QStringLiteral("order"), 20}},
+             QVariantMap{{QStringLiteral("id"), QStringLiteral("capture")},
+                         {QStringLiteral("label"), QStringLiteral("采集")},
+                         {QStringLiteral("order"), 30}}
+         }},
+        {QStringLiteral("parameters"), QVariantList{
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("exposureTimeUs")},
+                 {QStringLiteral("type"), QStringLiteral("number")},
+                 {QStringLiteral("label"), QStringLiteral("曝光 us")},
+                 {QStringLiteral("default"), 5000.0},
+                 {QStringLiteral("minimum"), 1.0},
+                 {QStringLiteral("maximum"), 10000000.0},
+                 {QStringLiteral("step"), 1.0},
+                 {QStringLiteral("decimals"), 3},
+                 {QStringLiteral("unit"), QStringLiteral("µs")},
+                 {QStringLiteral("group"), QStringLiteral("exposure")},
+                 {QStringLiteral("required"), true},
+                 {QStringLiteral("order"), 10}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("gain")},
+                 {QStringLiteral("type"), QStringLiteral("number")},
+                 {QStringLiteral("label"), QStringLiteral("增益")},
+                 {QStringLiteral("default"), 0.0},
+                 {QStringLiteral("minimum"), -24.0},
+                 {QStringLiteral("maximum"), 48.0},
+                 {QStringLiteral("step"), 0.1},
+                 {QStringLiteral("decimals"), 2},
+                 {QStringLiteral("unit"), QStringLiteral("dB")},
+                 {QStringLiteral("group"), QStringLiteral("exposure")},
+                 {QStringLiteral("order"), 20}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("frameRate")},
+                 {QStringLiteral("type"), QStringLiteral("number")},
+                 {QStringLiteral("label"), QStringLiteral("帧率")},
+                 {QStringLiteral("default"), 30.0},
+                 {QStringLiteral("minimum"), 0.1},
+                 {QStringLiteral("maximum"), 1000.0},
+                 {QStringLiteral("step"), 0.1},
+                 {QStringLiteral("decimals"), 2},
+                 {QStringLiteral("unit"), QStringLiteral("fps")},
+                 {QStringLiteral("group"), QStringLiteral("exposure")},
+                 {QStringLiteral("order"), 30}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("pixelFormat")},
+                 {QStringLiteral("type"), QStringLiteral("enum")},
+                 {QStringLiteral("label"), QStringLiteral("像素格式")},
+                 {QStringLiteral("default"), QStringLiteral("RGB8")},
+                 {QStringLiteral("group"), QStringLiteral("image")},
+                 {QStringLiteral("order"), 40},
+                 {QStringLiteral("options"), QVariantList{
+                      QVariantMap{{QStringLiteral("value"), QStringLiteral("Mono8")}},
+                      QVariantMap{{QStringLiteral("value"), QStringLiteral("RGB8")}},
+                      QVariantMap{{QStringLiteral("value"), QStringLiteral("BGR8")}}
+                  }}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("width")},
+                 {QStringLiteral("type"), QStringLiteral("integer")},
+                 {QStringLiteral("label"), QStringLiteral("宽度")},
+                 {QStringLiteral("default"), 320},
+                 {QStringLiteral("minimum"), 64},
+                 {QStringLiteral("maximum"), 4096},
+                 {QStringLiteral("step"), 1},
+                 {QStringLiteral("unit"), QStringLiteral("px")},
+                 {QStringLiteral("group"), QStringLiteral("image")},
+                 {QStringLiteral("order"), 50}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("height")},
+                 {QStringLiteral("type"), QStringLiteral("integer")},
+                 {QStringLiteral("label"), QStringLiteral("高度")},
+                 {QStringLiteral("default"), 240},
+                 {QStringLiteral("minimum"), 64},
+                 {QStringLiteral("maximum"), 4096},
+                 {QStringLiteral("step"), 1},
+                 {QStringLiteral("unit"), QStringLiteral("px")},
+                 {QStringLiteral("group"), QStringLiteral("image")},
+                 {QStringLiteral("order"), 60}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("offsetX")},
+                 {QStringLiteral("type"), QStringLiteral("integer")},
+                 {QStringLiteral("label"), QStringLiteral("ROI X")},
+                 {QStringLiteral("default"), 0},
+                 {QStringLiteral("minimum"), 0},
+                 {QStringLiteral("maximum"), 4096},
+                 {QStringLiteral("step"), 1},
+                 {QStringLiteral("unit"), QStringLiteral("px")},
+                 {QStringLiteral("group"), QStringLiteral("image")},
+                 {QStringLiteral("order"), 70}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("offsetY")},
+                 {QStringLiteral("type"), QStringLiteral("integer")},
+                 {QStringLiteral("label"), QStringLiteral("ROI Y")},
+                 {QStringLiteral("default"), 0},
+                 {QStringLiteral("minimum"), 0},
+                 {QStringLiteral("maximum"), 4096},
+                 {QStringLiteral("step"), 1},
+                 {QStringLiteral("unit"), QStringLiteral("px")},
+                 {QStringLiteral("group"), QStringLiteral("image")},
+                 {QStringLiteral("order"), 80}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("triggerSource")},
+                 {QStringLiteral("type"), QStringLiteral("string")},
+                 {QStringLiteral("label"), QStringLiteral("触发源")},
+                 {QStringLiteral("default"), QString()},
+                 {QStringLiteral("group"), QStringLiteral("capture")},
+                 {QStringLiteral("order"), 90}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("timeoutMs")},
+                 {QStringLiteral("type"), QStringLiteral("integer")},
+                 {QStringLiteral("label"), QStringLiteral("超时 ms")},
+                 {QStringLiteral("default"), 1000},
+                 {QStringLiteral("minimum"), 100},
+                 {QStringLiteral("maximum"), 60000},
+                 {QStringLiteral("step"), 1},
+                 {QStringLiteral("unit"), QStringLiteral("ms")},
+                 {QStringLiteral("group"), QStringLiteral("capture")},
+                 {QStringLiteral("order"), 100}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("captureDelayMs")},
+                 {QStringLiteral("type"), QStringLiteral("integer")},
+                 {QStringLiteral("label"), QStringLiteral("采集延迟")},
+                 {QStringLiteral("default"), 0},
+                 {QStringLiteral("minimum"), 0},
+                 {QStringLiteral("maximum"), 60000},
+                 {QStringLiteral("step"), 1},
+                 {QStringLiteral("unit"), QStringLiteral("ms")},
+                 {QStringLiteral("group"), QStringLiteral("capture")},
+                 {QStringLiteral("order"), 110},
+                 {QStringLiteral("advanced"), true}
+             }
+         }}
+    };
 }
 
 QVariantMap SimulatedCamera::applyParameters(const QVariantMap &parameters)
 {
+    if (m_applyDelayMs > 0)
+        QThread::msleep(static_cast<unsigned long>(m_applyDelayMs));
+
     const int previousWidth = m_width;
     const int previousHeight = m_height;
 
     QVariantMap values = parameterValues();
     for (auto it = parameters.constBegin(); it != parameters.constEnd(); ++it)
         values.insert(it.key(), it.value());
+
+    const QSet<QString> knownKeys{
+        QStringLiteral("exposureTimeUs"), QStringLiteral("gain"),
+        QStringLiteral("frameRate"), QStringLiteral("pixelFormat"),
+        QStringLiteral("offsetX"), QStringLiteral("offsetY"),
+        QStringLiteral("width"), QStringLiteral("height"),
+        QStringLiteral("triggerSource"), QStringLiteral("timeoutMs"),
+        QStringLiteral("captureDelayMs")
+    };
+    for (auto it = parameters.constBegin(); it != parameters.constEnd(); ++it) {
+        if (!knownKeys.contains(it.key()))
+            m_extraParameters.insert(it.key(), it.value());
+    }
 
     m_exposureTimeUs = std::clamp(
         doubleValue(values, QStringLiteral("exposureTimeUs"), m_exposureTimeUs),
@@ -135,17 +335,98 @@ QVariantMap SimulatedCamera::applyParameters(const QVariantMap &parameters)
     m_triggerSource = values.value(QStringLiteral("triggerSource"),
                                    m_triggerSource).toString();
 
+    if (m_hasNextApplySchemaOverride) {
+        m_parameterSchemaOverride = m_nextApplySchemaOverride;
+        m_hasParameterSchemaOverride = true;
+        m_hasNextApplySchemaOverride = false;
+        m_nextApplySchemaOverride.clear();
+    }
+
     emit parametersChanged();
     if (m_width != previousWidth || m_height != previousHeight)
         emit dimensionsChanged();
     if (m_connected)
         capture();
 
+    QVariantMap reportedValues = parameterValues();
+    if (!m_applyResponseFilter.isEmpty()) {
+        QVariantMap filtered;
+        for (const QString &key : std::as_const(m_applyResponseFilter)) {
+            if (reportedValues.contains(key))
+                filtered.insert(key, reportedValues.value(key));
+        }
+        reportedValues = filtered;
+    }
+
     return {
         {QStringLiteral("ok"), true},
         {QStringLiteral("error"), QString()},
-        {QStringLiteral("values"), parameterValues()}
+        {QStringLiteral("values"), reportedValues}
     };
+}
+
+void SimulatedCamera::setApplyDelayMs(int delayMs)
+{
+    m_applyDelayMs = std::max(0, delayMs);
+}
+
+void SimulatedCamera::setApplyResponseFilter(const QStringList &keys)
+{
+    m_applyResponseFilter = keys;
+}
+
+void SimulatedCamera::setRuntimeParameter(const QString &key,
+                                          const QVariant &value)
+{
+    if (key == QStringLiteral("exposureTimeUs"))
+        m_exposureTimeUs = value.toDouble();
+    else if (key == QStringLiteral("gain"))
+        m_gain = value.toDouble();
+    else if (key == QStringLiteral("frameRate"))
+        m_frameRate = value.toDouble();
+    else if (key == QStringLiteral("pixelFormat"))
+        m_pixelFormat = value.toString();
+    else if (key == QStringLiteral("offsetX"))
+        m_offsetX = value.toInt();
+    else if (key == QStringLiteral("offsetY"))
+        m_offsetY = value.toInt();
+    else if (key == QStringLiteral("width"))
+        m_width = value.toInt();
+    else if (key == QStringLiteral("height"))
+        m_height = value.toInt();
+    else if (key == QStringLiteral("triggerSource"))
+        m_triggerSource = value.toString();
+    else if (key == QStringLiteral("timeoutMs"))
+        m_captureTimeoutMs = value.toInt();
+    else if (key == QStringLiteral("captureDelayMs"))
+        m_captureDelayMs = value.toInt();
+    else
+        m_extraParameters.insert(key, value);
+    emit parametersChanged();
+}
+
+void SimulatedCamera::setParameterSchemaOverride(const QVariantMap &schema)
+{
+    m_parameterSchemaOverride = schema;
+    m_hasParameterSchemaOverride = true;
+}
+
+void SimulatedCamera::clearParameterSchemaOverride()
+{
+    m_parameterSchemaOverride.clear();
+    m_hasParameterSchemaOverride = false;
+}
+
+void SimulatedCamera::setParameterSchemaOverrideOnNextApply(
+    const QVariantMap &schema)
+{
+    m_nextApplySchemaOverride = schema;
+    m_hasNextApplySchemaOverride = true;
+}
+
+void SimulatedCamera::setParameterSchemaEnabled(bool enabled)
+{
+    m_parameterSchemaEnabled = enabled;
 }
 
 // 生成模拟测试图案
@@ -243,7 +524,8 @@ QImage SimulatedCamera::generateTestPattern() const
 QString SimulatedCamera::saveImageToTempFile(const QImage &img)
 {
     QString path = QDir::tempPath() + "/camera_" + m_name + ".png";
-    img.save(path, "PNG");
+    if (!img.save(path, "PNG"))
+        return QString();   // 写盘失败返回空路径，避免把不存在的文件当成功上报
     return path;
 }
 

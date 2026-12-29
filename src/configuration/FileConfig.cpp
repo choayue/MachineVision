@@ -4,6 +4,7 @@
 
 #include "FileConfig.h"
 #include <QFile>
+#include <QImageReader>
 #include <QSaveFile>
 #include <QTextStream>
 #include <QDir>
@@ -12,7 +13,13 @@
 #include <QCoreApplication>
 #include <QFileInfo>
 #include <QDesktopServices>
+#include <QColor>
+#include <QFont>
+#include <QImage>
+#include <QPainter>
+#include <QPen>
 #include <QUrl>
+#include <functional>
 
 FileConfig::FileConfig(QObject *parent)
     : QObject(parent)
@@ -85,6 +92,22 @@ QString FileConfig::dataRoot() const
     return baseDir();
 }
 
+QString FileConfig::tempDir() const
+{
+    return QDir::tempPath();
+}
+
+QSize FileConfig::imageSize(const QString &path) const
+{
+    QString localPath = path.trimmed();
+    if (localPath.startsWith(QStringLiteral("file://"), Qt::CaseInsensitive))
+        localPath = QUrl(localPath).toLocalFile();
+    if (localPath.isEmpty() || localPath.contains(QStringLiteral("://")))
+        return {};
+    QImageReader reader(localPath);
+    return reader.canRead() ? reader.size() : QSize();
+}
+
 bool FileConfig::revealPath(const QString &path) const
 {
     if (path.trimmed().isEmpty())
@@ -154,4 +177,104 @@ QString FileConfig::stateMachineDir() const
     QString dir = baseDir() + "/StateMachines";
     QDir().mkpath(dir);
     return dir;
+}
+
+QString FileConfig::ensureDefaultSampleImages() const
+{
+    const QString root = baseDir() + "/Images/Default";
+    const QString calibrationDir = root + "/Calibration";
+    const QString inspectionDir = root + "/Inspection";
+    QDir().mkpath(calibrationDir);
+    QDir().mkpath(inspectionDir);
+
+    const auto writeImage = [](const QString &path, int width, int height,
+                               const std::function<void(QPainter &)> &draw) {
+        if (QFileInfo::exists(path))
+            return true;
+        QImage image(width, height, QImage::Format_ARGB32_Premultiplied);
+        if (image.isNull())
+            return false;
+        image.fill(QColor(236, 239, 243));
+        QPainter painter(&image);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        draw(painter);
+        painter.end();
+        QSaveFile file(path);
+        if (!file.open(QIODevice::WriteOnly))
+            return false;
+        if (!image.save(&file, "PNG")) {
+            file.cancelWriting();
+            return false;
+        }
+        return file.commit();
+    };
+
+    const auto drawBackdrop = [](QPainter &painter, int width, int height,
+                                 const QString &label) {
+        painter.fillRect(QRect(0, 0, width, height), QColor(236, 239, 243));
+        QPen grid(QColor(217, 222, 229));
+        grid.setWidth(1);
+        painter.setPen(grid);
+        for (int x = 0; x <= width; x += 80)
+            painter.drawLine(x, 0, x, height);
+        for (int y = 0; y <= height; y += 80)
+            painter.drawLine(0, y, width, y);
+        painter.setPen(QColor(151, 159, 169));
+        QFont font(QStringLiteral("Sans Serif"));
+        font.setPixelSize(16);
+        font.setWeight(QFont::DemiBold);
+        painter.setFont(font);
+        painter.drawText(QRect(28, 22, width - 56, 28),
+                         Qt::AlignLeft | Qt::AlignVCenter, label);
+    };
+
+    bool ok = true;
+    for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 3; ++column) {
+            const int index = row * 3 + column + 1;
+            const double machineX = column * 20.0;
+            const double machineY = row * 20.0;
+            const int pixelX = 360 + column * 120;
+            const int pixelY = 440 - row * 120;
+            const QString label = QStringLiteral("CAL %1  ·  X %2 mm  ·  Y %3 mm")
+                    .arg(index, 2, 10, QLatin1Char('0'))
+                    .arg(machineX, 0, 'f', 0)
+                    .arg(machineY, 0, 'f', 0);
+            ok = writeImage(calibrationDir
+                            + QStringLiteral("/calibration-%1.png")
+                              .arg(index, 2, 10, QLatin1Char('0')),
+                            960, 640, [&](QPainter &painter) {
+                drawBackdrop(painter, 960, 640, label);
+                painter.setPen(QPen(QColor(155, 163, 173), 2));
+                painter.setBrush(Qt::NoBrush);
+                painter.drawEllipse(QPointF(pixelX, pixelY), 31.0, 31.0);
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(QColor(20, 23, 27));
+                painter.drawEllipse(QPointF(pixelX, pixelY), 17.0, 17.0);
+                painter.setBrush(QColor(75, 81, 89));
+                painter.drawEllipse(QPointF(pixelX, pixelY), 4.0, 4.0);
+            }) && ok;
+        }
+    }
+
+    ok = writeImage(inspectionDir + QStringLiteral("/capture.png"),
+                    960, 640, [&](QPainter &painter) {
+        drawBackdrop(painter, 960, 640,
+                     QStringLiteral("DEFAULT SAMPLE  ·  CAPTURE  ·  CIRCLE + LINE"));
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor(22, 25, 29));
+        painter.drawEllipse(QPointF(240, 240), 110.0, 110.0);
+        painter.setBrush(QColor(81, 88, 97));
+        painter.drawEllipse(QPointF(240, 240), 10.0, 10.0);
+        QPen sample(QColor(22, 25, 29), 14, Qt::SolidLine, Qt::RoundCap);
+        painter.setPen(sample);
+        painter.setBrush(Qt::NoBrush);
+        painter.drawLine(QPointF(430, 500), QPointF(860, 260));
+        painter.setPen(QPen(QColor(156, 164, 174), 2));
+        painter.setBrush(QColor(67, 72, 79));
+        painter.drawEllipse(QPointF(430, 500), 5.0, 5.0);
+        painter.drawEllipse(QPointF(860, 260), 5.0, 5.0);
+    }) && ok;
+
+    return ok ? root : QString();
 }

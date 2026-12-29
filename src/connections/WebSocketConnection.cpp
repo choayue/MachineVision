@@ -94,8 +94,15 @@ bool WebSocketConnection::sendHex(const QString &hex)
 {
     if (!m_connected)
         return false;
-    const QByteArray data = QByteArray::fromHex(
-        hex.simplified().remove(QLatin1Char(' ')).toLatin1());
+    const QString cleaned = hex.simplified().remove(QLatin1Char(' '));
+    if (cleaned.size() % 2 != 0)
+        return false;
+    for (int i = 0; i < cleaned.size(); ++i) {
+        const char c = cleaned.at(i).toLatin1();
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+            return false;
+    }
+    const QByteArray data = QByteArray::fromHex(cleaned.toLatin1());
     return m_socket->sendBinaryMessage(data) > 0;
 }
 

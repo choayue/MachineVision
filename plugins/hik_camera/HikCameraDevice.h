@@ -44,8 +44,12 @@ public:
     Q_INVOKABLE void connect();
     Q_INVOKABLE void disconnect();
     Q_INVOKABLE QVariant capture();
+    // 预览取帧：与 capture() 相同但不落盘，供连续预览使用
+    Q_INVOKABLE QVariant grabFrame();
     Q_INVOKABLE QVariantMap parameterValues() const;
+    Q_INVOKABLE QVariantMap parameterSchema() const;
     Q_INVOKABLE QVariantMap applyParameters(const QVariantMap &parameters);
+    static QVariantMap parameterSchemaDefinition();
 
 signals:
     void nameChanged();
@@ -55,6 +59,7 @@ signals:
     void dimensionsChanged();
 
 private:
+    QVariant captureInternal(bool persist);
     void setConnected(bool value);
     void setStatusText(const QString &text);
     bool openDevice(QString *error);

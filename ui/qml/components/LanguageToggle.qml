@@ -1,14 +1,16 @@
 import QtQuick
 import QtQuick.Controls
 import com.lcy.language
-import com.lcy.theme
 pragma ComponentBehavior: Bound
 
 FluentButton {
     id: root
 
-    label: Language.english ? Language.text("中文") : "EN"
-    glyph: "文"
+    property bool iconOnly: false
+
+    label: root.iconOnly ? ""
+           : (Language.english ? Language.text("中文") : "EN")
+    glyph: root.iconOnly || label === "" ? "文" : ""
     kind: "subtle"
     onClicked: Language.toggle()
 

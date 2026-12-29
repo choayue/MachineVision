@@ -39,7 +39,7 @@ int SystemMonitor::readCpuUsagePercent()
 #if defined(Q_OS_MACOS)
     host_cpu_load_info_data_t cpuLoad{};
     mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
-    const mach_port_t hostPort = mach_host_self();
+    static const mach_port_t hostPort = mach_host_self();
     if (host_statistics(hostPort, HOST_CPU_LOAD_INFO,
                         reinterpret_cast<host_info_t>(&cpuLoad), &count) != KERN_SUCCESS)
         return -1;
@@ -76,7 +76,7 @@ int SystemMonitor::readMemoryUsagePercent()
 #if defined(Q_OS_MACOS)
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
     vm_statistics64_data_t vmStats{};
-    const mach_port_t hostPort = mach_host_self();
+    static const mach_port_t hostPort = mach_host_self();
     if (host_statistics64(hostPort, HOST_VM_INFO64,
                           reinterpret_cast<host_info64_t>(&vmStats), &count) != KERN_SUCCESS) {
         qWarning() << "SystemMonitor: host_statistics64 failed";

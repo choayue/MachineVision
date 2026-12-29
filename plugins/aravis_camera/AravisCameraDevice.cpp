@@ -3,7 +3,9 @@
 
 #include <QDateTime>
 #include <QDir>
+#include <QMetaType>
 #include <QRegularExpression>
+#include <QSet>
 #include <QVector>
 
 #ifdef signals
@@ -68,6 +70,61 @@ double configDouble(const QVariantMap &config, const QString &key, double fallba
     bool ok = false;
     const double value = config.value(key).toDouble(&ok);
     return ok ? value : fallback;
+}
+
+bool numericValue(const QVariant &value, double *number)
+{
+    if (!value.isValid() || value.isNull())
+        return false;
+    const int type = value.metaType().id();
+    const bool numeric = type == QMetaType::Double || type == QMetaType::Float
+        || type == QMetaType::Int || type == QMetaType::UInt
+        || type == QMetaType::Long || type == QMetaType::ULong
+        || type == QMetaType::LongLong || type == QMetaType::ULongLong
+        || type == QMetaType::Short || type == QMetaType::UShort
+        || type == QMetaType::Char || type == QMetaType::SChar
+        || type == QMetaType::UChar;
+    bool ok = false;
+    const double parsed = value.toDouble(&ok);
+    if (!numeric || !ok || !std::isfinite(parsed))
+        return false;
+    if (number)
+        *number = parsed;
+    return true;
+}
+
+QString parameterRangeError(const QVariantMap &parameters)
+{
+    if (parameters.contains(QStringLiteral("gain"))) {
+        double gain = 0.0;
+        if (!numericValue(parameters.value(QStringLiteral("gain")), &gain))
+            return QStringLiteral("Gain must be a finite number");
+        if (gain < 0.0 || gain > 1000.0)
+            return QStringLiteral("Gain must be between 0 and 1000");
+    }
+    if (parameters.contains(QStringLiteral("timeoutMs"))) {
+        double timeout = 0.0;
+        if (!numericValue(parameters.value(QStringLiteral("timeoutMs")),
+                          &timeout)
+            || std::floor(timeout) != timeout) {
+            return QStringLiteral("timeoutMs must be an integer");
+        }
+        if (timeout < 100.0 || timeout > 60000.0)
+            return QStringLiteral("timeoutMs must be between 100 and 60000");
+    }
+    return {};
+}
+
+const QSet<QString> &knownParameterKeys()
+{
+    static const QSet<QString> keys{
+        QStringLiteral("exposureTimeUs"), QStringLiteral("gain"),
+        QStringLiteral("frameRate"), QStringLiteral("pixelFormat"),
+        QStringLiteral("offsetX"), QStringLiteral("offsetY"),
+        QStringLiteral("width"), QStringLiteral("height"),
+        QStringLiteral("triggerSource"), QStringLiteral("timeoutMs")
+    };
+    return keys;
 }
 
 enum class BayerPattern {
@@ -152,6 +209,10 @@ void AravisCameraDevice::setDeviceId(const QString &deviceId)
 
 void AravisCameraDevice::setConfig(const QVariantMap &config)
 {
+    for (auto it = config.constBegin(); it != config.constEnd(); ++it) {
+        if (!knownParameterKeys().contains(it.key()))
+            m_extraParameters.insert(it.key(), it.value());
+    }
     if (config.contains(QStringLiteral("timeoutMs"))) {
         m_captureTimeoutMs = std::clamp(
             configInt(config, QStringLiteral("timeoutMs"), m_captureTimeoutMs),
@@ -185,7 +246,7 @@ void AravisCameraDevice::setConfig(const QVariantMap &config)
 
 QVariantMap AravisCameraDevice::parameterValues() const
 {
-    return {
+    QVariantMap values{
         {QStringLiteral("exposureTimeUs"), m_exposureTimeUs > 0.0 ? m_exposureTimeUs : 5000.0},
         {QStringLiteral("gain"), m_gain >= 0.0 ? m_gain : 0.0},
         {QStringLiteral("frameRate"), m_frameRate > 0.0 ? m_frameRate : 30.0},
@@ -198,10 +259,176 @@ QVariantMap AravisCameraDevice::parameterValues() const
         {QStringLiteral("triggerSource"), m_triggerSource},
         {QStringLiteral("timeoutMs"), m_captureTimeoutMs}
     };
+    for (auto it = m_extraParameters.constBegin();
+         it != m_extraParameters.constEnd(); ++it) {
+        values.insert(it.key(), it.value());
+    }
+    return values;
+}
+
+QVariantMap AravisCameraDevice::parameterSchema() const
+{
+    return parameterSchemaDefinition();
+}
+
+QVariantMap AravisCameraDevice::parameterSchemaDefinition()
+{
+    return {
+        {QStringLiteral("schemaVersion"), 1},
+        {QStringLiteral("id"), QStringLiteral("aravis.genicam.camera")},
+        {QStringLiteral("revision"), 1},
+        {QStringLiteral("groups"), QVariantList{
+             QVariantMap{{QStringLiteral("id"), QStringLiteral("exposure")},
+                         {QStringLiteral("label"), QStringLiteral("曝光与增益")},
+                         {QStringLiteral("order"), 10}},
+             QVariantMap{{QStringLiteral("id"), QStringLiteral("image")},
+                         {QStringLiteral("label"), QStringLiteral("图像")},
+                         {QStringLiteral("order"), 20}},
+             QVariantMap{{QStringLiteral("id"), QStringLiteral("capture")},
+                         {QStringLiteral("label"), QStringLiteral("采集")},
+                         {QStringLiteral("order"), 30}}
+         }},
+        {QStringLiteral("parameters"), QVariantList{
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("exposureTimeUs")},
+                 {QStringLiteral("type"), QStringLiteral("number")},
+                 {QStringLiteral("label"), QStringLiteral("曝光 us")},
+                 {QStringLiteral("default"), 5000.0},
+                 {QStringLiteral("minimum"), 1.0},
+                 {QStringLiteral("maximum"), 10000000.0},
+                 {QStringLiteral("step"), 1.0},
+                 {QStringLiteral("decimals"), 3},
+                 {QStringLiteral("unit"), QStringLiteral("µs")},
+                 {QStringLiteral("group"), QStringLiteral("exposure")},
+                 {QStringLiteral("order"), 10}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("gain")},
+                 {QStringLiteral("type"), QStringLiteral("number")},
+                 {QStringLiteral("label"), QStringLiteral("增益")},
+                 {QStringLiteral("default"), 0.0},
+                 {QStringLiteral("minimum"), 0.0},
+                 {QStringLiteral("maximum"), 1000.0},
+                 {QStringLiteral("step"), 0.1},
+                 {QStringLiteral("decimals"), 2},
+                 {QStringLiteral("group"), QStringLiteral("exposure")},
+                 {QStringLiteral("order"), 20}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("frameRate")},
+                 {QStringLiteral("type"), QStringLiteral("number")},
+                 {QStringLiteral("label"), QStringLiteral("帧率")},
+                 {QStringLiteral("default"), 30.0},
+                 {QStringLiteral("minimum"), 0.1},
+                 {QStringLiteral("maximum"), 1000.0},
+                 {QStringLiteral("step"), 0.1},
+                 {QStringLiteral("decimals"), 2},
+                 {QStringLiteral("unit"), QStringLiteral("fps")},
+                 {QStringLiteral("group"), QStringLiteral("exposure")},
+                 {QStringLiteral("order"), 30}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("pixelFormat")},
+                 {QStringLiteral("type"), QStringLiteral("enum")},
+                 {QStringLiteral("label"), QStringLiteral("像素格式")},
+                 {QStringLiteral("default"), QStringLiteral("RGB8Packed")},
+                 {QStringLiteral("group"), QStringLiteral("image")},
+                 {QStringLiteral("order"), 40},
+                 {QStringLiteral("options"), QVariantList{
+                      QVariantMap{{QStringLiteral("value"), QStringLiteral("Mono8")}},
+                      QVariantMap{{QStringLiteral("value"), QStringLiteral("RGB8Packed")},
+                                  {QStringLiteral("label"), QStringLiteral("RGB8")}},
+                      QVariantMap{{QStringLiteral("value"), QStringLiteral("BGR8Packed")},
+                                  {QStringLiteral("label"), QStringLiteral("BGR8")}},
+                      QVariantMap{{QStringLiteral("value"), QStringLiteral("BayerRG8")}},
+                      QVariantMap{{QStringLiteral("value"), QStringLiteral("BayerGR8")}},
+                      QVariantMap{{QStringLiteral("value"), QStringLiteral("BayerGB8")}},
+                      QVariantMap{{QStringLiteral("value"), QStringLiteral("BayerBG8")}}
+                  }}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("width")},
+                 {QStringLiteral("type"), QStringLiteral("integer")},
+                 {QStringLiteral("label"), QStringLiteral("宽度")},
+                 {QStringLiteral("default"), 640},
+                 {QStringLiteral("minimum"), 1},
+                 {QStringLiteral("maximum"), 16384},
+                 {QStringLiteral("step"), 1},
+                 {QStringLiteral("unit"), QStringLiteral("px")},
+                 {QStringLiteral("group"), QStringLiteral("image")},
+                 {QStringLiteral("order"), 50}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("height")},
+                 {QStringLiteral("type"), QStringLiteral("integer")},
+                 {QStringLiteral("label"), QStringLiteral("高度")},
+                 {QStringLiteral("default"), 480},
+                 {QStringLiteral("minimum"), 1},
+                 {QStringLiteral("maximum"), 16384},
+                 {QStringLiteral("step"), 1},
+                 {QStringLiteral("unit"), QStringLiteral("px")},
+                 {QStringLiteral("group"), QStringLiteral("image")},
+                 {QStringLiteral("order"), 60}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("offsetX")},
+                 {QStringLiteral("type"), QStringLiteral("integer")},
+                 {QStringLiteral("label"), QStringLiteral("ROI X")},
+                 {QStringLiteral("default"), 0},
+                 {QStringLiteral("minimum"), 0},
+                 {QStringLiteral("maximum"), 16384},
+                 {QStringLiteral("step"), 1},
+                 {QStringLiteral("unit"), QStringLiteral("px")},
+                 {QStringLiteral("group"), QStringLiteral("image")},
+                 {QStringLiteral("order"), 70}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("offsetY")},
+                 {QStringLiteral("type"), QStringLiteral("integer")},
+                 {QStringLiteral("label"), QStringLiteral("ROI Y")},
+                 {QStringLiteral("default"), 0},
+                 {QStringLiteral("minimum"), 0},
+                 {QStringLiteral("maximum"), 16384},
+                 {QStringLiteral("step"), 1},
+                 {QStringLiteral("unit"), QStringLiteral("px")},
+                 {QStringLiteral("group"), QStringLiteral("image")},
+                 {QStringLiteral("order"), 80}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("triggerSource")},
+                 {QStringLiteral("type"), QStringLiteral("string")},
+                 {QStringLiteral("label"), QStringLiteral("触发源")},
+                 {QStringLiteral("default"), QString()},
+                 {QStringLiteral("group"), QStringLiteral("capture")},
+                 {QStringLiteral("order"), 90}
+             },
+             QVariantMap{
+                 {QStringLiteral("key"), QStringLiteral("timeoutMs")},
+                 {QStringLiteral("type"), QStringLiteral("integer")},
+                 {QStringLiteral("label"), QStringLiteral("超时 ms")},
+                 {QStringLiteral("default"), 3000},
+                 {QStringLiteral("minimum"), 100},
+                 {QStringLiteral("maximum"), 60000},
+                 {QStringLiteral("step"), 1},
+                 {QStringLiteral("unit"), QStringLiteral("ms")},
+                 {QStringLiteral("group"), QStringLiteral("capture")},
+                 {QStringLiteral("order"), 100}
+             }
+         }}
+    };
 }
 
 QVariantMap AravisCameraDevice::applyParameters(const QVariantMap &parameters)
 {
+    const QString rangeError = parameterRangeError(parameters);
+    if (!rangeError.isEmpty()) {
+        setStatusText(rangeError);
+        return {
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), rangeError},
+            {QStringLiteral("values"), parameterValues()}
+        };
+    }
     setConfig(parameters);
     if (!m_camera) {
         setStatusText(QStringLiteral("Not connected - parameters staged"));
@@ -250,6 +477,16 @@ void AravisCameraDevice::disconnect()
 
 QVariant AravisCameraDevice::capture()
 {
+    return captureInternal(true);
+}
+
+QVariant AravisCameraDevice::grabFrame()
+{
+    return captureInternal(false);
+}
+
+QVariant AravisCameraDevice::captureInternal(bool persist)
+{
     if (!m_camera) {
         QString error;
         if (!openCamera(&error)) {
@@ -288,9 +525,11 @@ QVariant AravisCameraDevice::capture()
         emit dimensionsChanged();
     }
 
-    if (!saveImage(image, &imageError)) {
-        setStatusText(imageError);
-        return {};
+    if (persist) {
+        if (!saveImage(image, &imageError)) {
+            setStatusText(imageError);
+            return {};
+        }
     }
 
     setStatusText(QStringLiteral("Connected - Aravis %1x%2 %3")
@@ -469,8 +708,10 @@ bool AravisCameraDevice::selectPreferredPixelFormat(QString *error)
     gint64 *formats = arv_camera_dup_available_pixel_formats(
         m_camera, &formatCount, &gerror);
     if (gerror || !formats) {
+        // 无论是否提供 out 参数都释放 GError，避免 error==nullptr 时泄漏
+        const QString message = aravisErrorText(&gerror);
         if (error)
-            *error = aravisErrorText(&gerror);
+            *error = message;
         return false;
     }
 
@@ -503,8 +744,9 @@ bool AravisCameraDevice::selectPreferredPixelFormat(QString *error)
 
     arv_camera_set_pixel_format(m_camera, selected, &gerror);
     if (gerror) {
+        const QString message = aravisErrorText(&gerror);
         if (error)
-            *error = aravisErrorText(&gerror);
+            *error = message;
         return false;
     }
     return true;

@@ -14,7 +14,13 @@ StateMachineActionWorker::StateMachineActionWorker(QObject *parent)
 
 StateMachineActionWorker::~StateMachineActionWorker()
 {
-    detachEngine();
+    // 析构阶段禁止重入事件循环
+    detachEngine(false);
+    // 兜底：确保线程已停止，避免“QThread destroyed while running”致命中断
+    if (m_thread.isRunning()) {
+        m_thread.quit();
+        m_thread.wait();
+    }
 }
 
 bool StateMachineActionWorker::attachEngine(QObject *engine)
@@ -76,10 +82,12 @@ void StateMachineActionWorker::detachEngine(bool allowEventProcessing)
             m_thread.wait(1000);
         }
     }
-    if (m_homeParent && !engine->parent())
+    // 仅在线程确已停止时迁回宿主线程，避免对仍在运行线程上的对象跨线程 setParent
+    if (!m_thread.isRunning() && m_homeParent && !engine->parent())
         engine->setParent(m_homeParent);
     m_engine = nullptr;
-    cancelPending(m_epoch.load(std::memory_order_relaxed));
+    // 推进 epoch 使已排队 lambda 失效（原值回写等于无操作，会留下捕获 this 的悬挂调用）
+    cancelPending(++m_epoch);
     m_homeThread = nullptr;
     m_homeParent.clear();
 }
@@ -110,13 +118,14 @@ void StateMachineActionWorker::cancelPending(quint64 epoch)
 
 void StateMachineActionWorker::evaluateCondition(quint64 epoch, quint64 requestId,
                                                  const QString &condition,
-                                                 const QVariantMap &context)
+                                                 const QVariantMap &context,
+                                                 bool dryRun)
 {
-    postToEngine(epoch, requestId, [this, epoch, requestId, condition, context]() {
+    postToEngine(epoch, requestId, [this, epoch, requestId, condition, context, dryRun]() {
         if (!isCurrentEpoch(epoch))
             return;
         setEngineCancelled(false);
-        const InvocationResult result = invokeScript(condition, context);
+        const InvocationResult result = invokeScript(condition, context, dryRun);
         emit conditionFinished(requestId, result.invoked,
                                result.value.toBool(), result.error, result.verdict);
     });
@@ -125,10 +134,10 @@ void StateMachineActionWorker::evaluateCondition(quint64 epoch, quint64 requestI
 void StateMachineActionWorker::runAction(quint64 epoch, quint64 requestId,
                                          const QString &action,
                                          const QVariantMap &context,
-                                         bool resetVerdict)
+                                         bool resetVerdict, bool dryRun)
 {
     postToEngine(epoch, requestId,
-                 [this, epoch, requestId, action, context, resetVerdict]() {
+                 [this, epoch, requestId, action, context, resetVerdict, dryRun]() {
         if (!isCurrentEpoch(epoch))
             return;
         setEngineCancelled(false);
@@ -136,7 +145,7 @@ void StateMachineActionWorker::runAction(quint64 epoch, quint64 requestId,
             QMetaObject::invokeMethod(m_engine, "setVerdict", Qt::DirectConnection,
                                       Q_ARG(QString, QString()));
         }
-        const InvocationResult result = invokeScript(action, context);
+        const InvocationResult result = invokeScript(action, context, dryRun);
         emit actionFinished(requestId, result.invoked, result.value,
                             result.error, result.verdict);
     });
@@ -163,7 +172,7 @@ void StateMachineActionWorker::invokeFunction(quint64 epoch, quint64 requestId,
 }
 
 StateMachineActionWorker::InvocationResult StateMachineActionWorker::invokeScript(
-    const QString &code, const QVariantMap &context)
+    const QString &code, const QVariantMap &context, bool dryRun)
 {
     InvocationResult result;
     const QString source = code.trimmed();
@@ -172,6 +181,12 @@ StateMachineActionWorker::InvocationResult StateMachineActionWorker::invokeScrip
                                 : QStringLiteral("脚本引擎未连接");
         return result;
     }
+
+    bool previousDryRun = false;
+    QMetaObject::invokeMethod(m_engine, "dryRun", Qt::DirectConnection,
+                              Q_RETURN_ARG(bool, previousDryRun));
+    QMetaObject::invokeMethod(m_engine, "setDryRun", Qt::DirectConnection,
+                              Q_ARG(bool, dryRun));
 
     bool hasFunction = false;
     const bool checked = QMetaObject::invokeMethod(
@@ -191,6 +206,8 @@ StateMachineActionWorker::InvocationResult StateMachineActionWorker::invokeScrip
     result.error = m_engine->property("lastError").toString();
     result.verdict = m_engine->property("verdict").toString();
     result.invoked = result.invoked && result.error.isEmpty();
+    QMetaObject::invokeMethod(m_engine, "setDryRun", Qt::DirectConnection,
+                              Q_ARG(bool, previousDryRun));
     return result;
 }
 

@@ -8,12 +8,13 @@ pragma ComponentBehavior: Bound
 RadioButton {
     id: root
 
-    implicitHeight: 32
+    implicitHeight: 34
     spacing: Theme.spacingSm
     padding: 0
     hoverEnabled: true
     focusPolicy: Qt.StrongFocus
     Accessible.role: Accessible.RadioButton
+    Accessible.name: text
 
     indicator: Rectangle {
         implicitWidth: 20
@@ -34,6 +35,13 @@ RadioButton {
             radius: 4
             color: Theme.textOnAccent
             visible: root.checked
+
+            // 内点从中心长出来，与 Fluent 的一致性反馈一致。
+            scale: root.checked ? 1.0 : 0.2
+            opacity: root.checked ? 1.0 : 0.0
+            Behavior on scale { NumberAnimation { duration: Theme.motionFast
+                                                easing.type: Theme.easingEnter } }
+            Behavior on opacity { NumberAnimation { duration: Theme.motionFast } }
         }
 
         Rectangle {
@@ -41,12 +49,12 @@ RadioButton {
             anchors.margins: -(Theme.focusRingWidth + 1)
             radius: width / 2
             color: "transparent"
-            visible: root.activeFocus
+            visible: root.visualFocus
             border.width: Theme.focusRingWidth
             border.color: Theme.focusRingOuter
         }
 
-        Behavior on color { ColorAnimation { duration: Theme.durationFast } }
+        Behavior on color { ColorAnimation { duration: Theme.motionFast } }
     }
 
     contentItem: Label {
@@ -54,7 +62,7 @@ RadioButton {
         leftPadding: root.indicator.width + root.spacing
         color: root.enabled ? Theme.textPrimary : Theme.textMuted
         font.family: Theme.fontFamily
-        font.pixelSize: Theme.fontBody
+        font.pixelSize: Theme.fontBodyLarge
         lineHeight: Theme.lineHeightBody
         lineHeightMode: Text.FixedHeight
         verticalAlignment: Text.AlignVCenter

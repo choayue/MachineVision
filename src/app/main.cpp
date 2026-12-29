@@ -7,6 +7,8 @@
 #include <QQuickStyle>
 #include <QTimer>
 
+#include "cameras/CameraPreviewImageProvider.h"
+
 
 int main(int argc, char *argv[])
 {
@@ -18,6 +20,9 @@ int main(int argc, char *argv[])
 
     QQmlApplicationEngine engine;
     engine.addImportPath(QCoreApplication::applicationDirPath());
+    // 连续预览的内存帧 provider：必须在加载 QML 前注册，CameraManager 复用同一实例。
+    engine.addImageProvider(QStringLiteral("camera-preview"),
+                            createSharedCameraPreviewProvider());
 
     QObject::connect(
         &engine,
@@ -28,7 +33,7 @@ int main(int argc, char *argv[])
     // 文档截图/自动验收：MACHINEVISION_START_PAGE 指定启动页签，
     // MACHINEVISION_APP_SHOT 在界面稳定后截图并退出。
     engine.rootContext()->setContextProperty(
-        QStringLiteral("startupPage"),
+        QStringLiteral("initialPageIndex"),
         qEnvironmentVariableIntValue("MACHINEVISION_START_PAGE"));
     engine.loadFromModule("MachineVision", "Main");
 

@@ -64,18 +64,24 @@ protected:
             }
         }
 
-        // 单行注释
-        const QRegularExpressionMatch lineComment =
-                m_lineComment.match(text);
-        if (lineComment.hasMatch())
-            apply(masked, lineComment.capturedStart(),
-                  text.size() - lineComment.capturedStart(), m_commentFormat);
-
-        // 字符串
+        // 字符串先于单行注释处理，避免把字符串里的 // 误判为注释
         QRegularExpressionMatchIterator strings = m_string.globalMatch(text);
         while (strings.hasNext()) {
             const QRegularExpressionMatch match = strings.next();
+            if (isMasked(masked, match.capturedStart()))
+                continue;
             apply(masked, match.capturedStart(), match.capturedLength(), m_stringFormat);
+        }
+
+        // 单行注释：跳过落在字符串/块注释里的 //
+        QRegularExpressionMatchIterator lineComments = m_lineComment.globalMatch(text);
+        while (lineComments.hasNext()) {
+            const QRegularExpressionMatch match = lineComments.next();
+            const int begin = match.capturedStart();
+            if (isMasked(masked, begin))
+                continue;
+            apply(masked, begin, text.size() - begin, m_commentFormat);
+            break;
         }
 
         // 关键字、数字、自定义 API
@@ -140,7 +146,16 @@ private:
         QTextCharFormat apiFormat;
         apiFormat.setForeground(apiColor);
         apiFormat.setFontWeight(QFont::DemiBold);
+        const QStringList assistNames{
+            QStringLiteral("roi"),
+            QStringLiteral("lineCaliper"),
+            QStringLiteral("circleCaliper"),
+            QStringLiteral("findLine"),
+            QStringLiteral("findCircle")
+        };
         QStringList names = ScriptReference::apiNames();
+        for (const QString &assist : assistNames)
+            names.removeAll(assist);
         names.sort();
         QStringList escaped;
         for (const QString &name : std::as_const(names))
@@ -148,9 +163,20 @@ private:
         m_rules.append({QRegularExpression(
                             QStringLiteral("\\b(?:%1)\\b").arg(escaped.join(QLatin1Char('|')))),
                         apiFormat});
+
+        QTextCharFormat assistFormat = apiFormat;
+        assistFormat.setFontUnderline(true);
+        assistFormat.setForeground(QColor(darkMode ? QStringLiteral("#7CD4FD")
+                                                   : QStringLiteral("#005FB8")));
+        QStringList assistEscaped;
+        for (const QString &name : assistNames)
+            assistEscaped.append(QRegularExpression::escape(name));
+        m_rules.append({QRegularExpression(
+                            QStringLiteral("\\b(?:%1)\\b")
+                                .arg(assistEscaped.join(QLatin1Char('|')))),
+                        assistFormat});
     }
 
-    Rule m_lineCommentRule;
     QRegularExpression m_lineComment{QStringLiteral("//[^\\n]*")};
     QRegularExpression m_blockCommentStart{QStringLiteral("/\\*")};
     QRegularExpression m_string{QStringLiteral("\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'|`(?:\\\\.|[^`\\\\])*`")};

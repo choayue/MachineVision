@@ -2,6 +2,8 @@
 
 #include "AravisCameraDevice.h"
 
+#include <QThread>
+
 #ifdef signals
 #undef signals
 #endif
@@ -46,6 +48,24 @@ QVariantMap AravisCameraPlugin::metadata() const
         {QStringLiteral("apiVersion"), 1},
         {QStringLiteral("sdkConfigured"), true},
         {QStringLiteral("sdkVersion"), QStringLiteral(ARAVIS_VERSION)},
+        {QStringLiteral("parameterSchema"),
+         AravisCameraDevice::parameterSchemaDefinition()},
+        {QStringLiteral("pixelFormats"), QVariantList{
+            QVariantMap{{QStringLiteral("display"), QStringLiteral("Mono8")},
+                        {QStringLiteral("value"), QStringLiteral("Mono8")}},
+            QVariantMap{{QStringLiteral("display"), QStringLiteral("RGB8")},
+                        {QStringLiteral("value"), QStringLiteral("RGB8Packed")}},
+            QVariantMap{{QStringLiteral("display"), QStringLiteral("BGR8")},
+                        {QStringLiteral("value"), QStringLiteral("BGR8Packed")}},
+            QVariantMap{{QStringLiteral("display"), QStringLiteral("BayerRG8")},
+                        {QStringLiteral("value"), QStringLiteral("BayerRG8")}},
+            QVariantMap{{QStringLiteral("display"), QStringLiteral("BayerGR8")},
+                        {QStringLiteral("value"), QStringLiteral("BayerGR8")}},
+            QVariantMap{{QStringLiteral("display"), QStringLiteral("BayerGB8")},
+                        {QStringLiteral("value"), QStringLiteral("BayerGB8")}},
+            QVariantMap{{QStringLiteral("display"), QStringLiteral("BayerBG8")},
+                        {QStringLiteral("value"), QStringLiteral("BayerBG8")}}
+        }},
         {QStringLiteral("status"),
          QStringLiteral("Aravis %1 configured").arg(QStringLiteral(ARAVIS_VERSION))}
     };
@@ -108,7 +128,15 @@ QVariantMap AravisCameraPlugin::createCamera(const QString &instanceName,
 
 void AravisCameraPlugin::destroyCamera(QObject *camera)
 {
-    delete camera;
+    if (!camera)
+        return;
+    camera->disconnect();
+    // 同线程同步删除以立即释放设备（避免后续相机等待设备锁）；
+    // 跨线程（已迁移到工作线程）用 deleteLater 保证线程安全
+    if (camera->thread() == QThread::currentThread())
+        delete camera;
+    else
+        camera->deleteLater();
 }
 
 QString AravisCameraPlugin::lastError() const

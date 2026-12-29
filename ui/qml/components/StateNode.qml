@@ -7,8 +7,8 @@ pragma ComponentBehavior: Bound
 Item {
     id: root
 
-    width: 184
-    height: 82
+    width: 196
+    height: 90
 
     property string nodeId: ""
     property string nodeTitle: ""
@@ -36,7 +36,7 @@ Item {
     Rectangle {
         id: body
         anchors.fill: parent
-        radius: Theme.radiusXLarge
+        radius: Theme.cardRadius
         color: root.activeState ? Theme.successSoft : (hoverArea.containsMouse ? Theme.surfaceRaised : Theme.panel)
         border.width: root.selected || root.activeState || root.connectionSource ? 2 : 1
         border.color: root.activeState ? Theme.success
@@ -44,17 +44,18 @@ Item {
                      : (root.selected ? Theme.accent : Theme.border))
 
         scale: root.activeState ? 1.015 : 1.0
-        Behavior on scale { NumberAnimation { duration: Theme.durationFast; easing.type: Easing.OutCubic } }
-        Behavior on color { ColorAnimation { duration: 120 } }
-        Behavior on border.color { ColorAnimation { duration: 120 } }
+        Behavior on scale { NumberAnimation { duration: Theme.motionFast; easing.type: Theme.easingEnter } }
+        Behavior on color { ColorAnimation { duration: Theme.motionFast } }
+        Behavior on border.color { ColorAnimation { duration: Theme.motionFast } }
 
         Rectangle {
             anchors.top: parent.top
             anchors.left: parent.left
             anchors.right: parent.right
-            height: 4
-            radius: Theme.radiusSmall
-            color: root.activeState ? Theme.success : Theme.accent
+            height: 3
+            topLeftRadius: Theme.cardRadius
+            topRightRadius: Theme.cardRadius
+            color: root.activeState ? Theme.success : Theme.accentBright
         }
 
         Label {
@@ -64,10 +65,11 @@ Item {
             anchors.top: parent.top
             anchors.leftMargin: 14
             anchors.rightMargin: root.arrayEnabled ? 70 : 14
-            anchors.topMargin: 15
+            anchors.topMargin: 17
             text: Language.text(root.nodeTitle)
             color: Theme.textPrimary
-            font.pixelSize: 14
+            font.family: Theme.fontFamily
+            font.pixelSize: Theme.fontSubtitle
             font.weight: Font.DemiBold
             elide: Text.ElideRight
         }
@@ -76,11 +78,11 @@ Item {
             anchors.left: parent.left
             anchors.bottom: parent.bottom
             anchors.leftMargin: 14
-            anchors.bottomMargin: 13
+            anchors.bottomMargin: 14
             text: root.nodeId
             color: Theme.textMuted
             font.family: Theme.fontFamilyMono
-            font.pixelSize: 10
+            font.pixelSize: Theme.fontMicro
             elide: Text.ElideRight
             width: parent.width - (initialBadge.visible ? 90 : 28)
         }
@@ -91,9 +93,9 @@ Item {
             anchors.bottom: parent.bottom
             anchors.rightMargin: 12
             anchors.bottomMargin: 10
-            width: 42
-            height: 20
-            radius: 4
+            width: 46
+            height: 22
+            radius: Theme.controlRadius
             visible: root.initialState
             color: Theme.accentSoft
             border.color: Theme.accent
@@ -102,8 +104,9 @@ Item {
             Label {
                 anchors.centerIn: parent
                 text: "INIT"
-                color: Theme.accent
-                font.pixelSize: 9
+                color: Theme.accentBright
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontMicro
                 font.weight: Font.DemiBold
             }
         }
@@ -114,9 +117,9 @@ Item {
             anchors.top: parent.top
             anchors.rightMargin: 10
             anchors.topMargin: 9
-            width: 58
-            height: 18
-            radius: 4
+            width: 64
+            height: 20
+            radius: Theme.controlRadius
             visible: root.arrayEnabled
             color: Theme.accentSoft
             border.color: Theme.accent
@@ -125,8 +128,9 @@ Item {
             Label {
                 anchors.centerIn: parent
                 text: "ARRAY " + root.arrayPointCount
-                color: Theme.accent
-                font.pixelSize: 8
+                color: Theme.accentBright
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontMicro
                 font.weight: Font.DemiBold
             }
         }

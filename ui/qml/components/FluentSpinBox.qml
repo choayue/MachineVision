@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Layouts
 import com.lcy.theme
 pragma ComponentBehavior: Bound
 
@@ -11,41 +12,54 @@ SpinBox {
 
     property bool compact: false
 
-    implicitHeight: compact ? 30 : 34
-    // SpinBox 默认自带 Control padding，会叠在 contentItem 的 leftPadding 上，
-    // 导致数字比普通输入框更靠右、看起来“前面多了一段空格”。清零后由
-    // contentItem 统一使用与 FluentTextField 相同的 10px 左内边距。
+    Layout.maximumWidth: Theme.fieldMaxWidth
+    implicitHeight: compact ? 28 : 32
+    // 与 FluentTextField / FluentComboBox / FluentTextArea 使用同一左内边距；
+    // 右内边距只在这里留出加减按钮区域，contentItem 不再重复叠加 padding，
+    // 否则 88px 数值框留给数字的宽度不足，1883 这样的端口号会被裁掉首位。
     padding: 0
-    leftPadding: 0
-    // 右侧给加/减按钮留出点击区域；否则 contentItem 会盖住 up/down 指示器，
-    // 点击上下箭头会被 TextInput 吃掉，表现得“点了没反应”。
+    leftPadding: Theme.inputPaddingH
     rightPadding: 30
     topPadding: 0
     bottomPadding: 0
     editable: true
     font.family: Theme.fontFamily
-    font.pixelSize: compact ? Theme.fontCaption : Theme.fontBody
+    font.pixelSize: compact ? Theme.fontTable : Theme.fontBodyLarge
     hoverEnabled: true
 
     background: Rectangle {
         radius: Theme.controlRadius
         color: !root.enabled ? Theme.surfaceMuted : Theme.input
-        border.width: root.activeFocus ? 2 : 1
-        border.color: root.activeFocus ? Theme.accent
+        border.width: 1
+        border.color: root.activeFocus ? Theme.accentLine
                     : root.hovered ? Theme.borderStrong : Theme.border
         opacity: root.enabled ? 1.0 : 0.65
+
+        Behavior on border.color { ColorAnimation { duration: Theme.motionFast } }
+
+        Rectangle {
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            anchors.leftMargin: Theme.controlRadius
+            anchors.rightMargin: Theme.controlRadius
+            height: root.activeFocus ? 1 : 0
+            radius: 0
+            color: Theme.accent
+        }
     }
 
     contentItem: TextInput {
         id: valueInput
 
-        leftPadding: 10
-        rightPadding: 30
+        leftPadding: 0
+        rightPadding: 0
         text: root.textFromValue(root.value, root.locale)
         color: root.enabled ? Theme.textPrimary : Theme.textMuted
         font: root.font
         horizontalAlignment: TextInput.AlignLeft
         verticalAlignment: TextInput.AlignVCenter
+        clip: true
         selectByMouse: true
         readOnly: !root.editable
         validator: root.validator
@@ -68,11 +82,11 @@ SpinBox {
     up.indicator: Rectangle {
         x: root.width - width - 1
         y: 1
-        width: 26
+        width: 22
         height: (root.height - 3) / 2
-        color: root.up.hovered ? Theme.controlHover
-                              : root.up.pressed ? Theme.controlPressed : "transparent"
-        radius: 3
+        color: root.up.pressed ? Theme.controlPressed
+                              : root.up.hovered ? Theme.controlHover : "transparent"
+        radius: Theme.radiusSmall
 
         FluentIcon {
             anchors.centerIn: parent
@@ -86,11 +100,11 @@ SpinBox {
     down.indicator: Rectangle {
         x: root.width - width - 1
         y: root.height / 2 + 0.5
-        width: 26
+        width: 22
         height: (root.height - 3) / 2
-        color: root.down.hovered ? Theme.controlHover
-                                : root.down.pressed ? Theme.controlPressed : "transparent"
-        radius: 3
+        color: root.down.pressed ? Theme.controlPressed
+                                : root.down.hovered ? Theme.controlHover : "transparent"
+        radius: Theme.radiusSmall
 
         FluentIcon {
             anchors.centerIn: parent

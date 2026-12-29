@@ -47,6 +47,7 @@ void TcpConnection::setIpAddress(const QString &ip)
 
 void TcpConnection::setPort(int port)
 {
+    port = qBound(1, port, 65535);
     if (m_port == port)
         return;
     m_port = port;
@@ -106,6 +107,14 @@ bool TcpConnection::sendHex(const QString &hex)
     if (!m_connected)
         return false;
     const QString cleaned = hex.simplified().remove(QLatin1Char(' '));
+    // fromHex 会静默忽略非法字符，先校验偶数长度且全为 hex，避免发错数据仍报成功
+    if (cleaned.size() % 2 != 0)
+        return false;
+    for (int i = 0; i < cleaned.size(); ++i) {
+        const char c = cleaned.at(i).toLatin1();
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+            return false;
+    }
     return m_socket->write(QByteArray::fromHex(cleaned.toLatin1())) >= 0;
 }
 
@@ -149,9 +158,14 @@ void TcpConnection::processIncoming(const QByteArray &data)
 {
     if (data.isEmpty())
         return;
+    constexpr int kMaxBuffer = 8 * 1024 * 1024;
     m_buffer.append(data);
+    if (m_buffer.size() > kMaxBuffer)
+        m_buffer.remove(0, m_buffer.size() - kMaxBuffer);
     emit dataReceived(QString::fromUtf8(data));
     m_lineBuffer.append(data);
+    if (m_lineBuffer.size() > kMaxBuffer)
+        m_lineBuffer.remove(0, m_lineBuffer.size() - kMaxBuffer);
     int newline = m_lineBuffer.indexOf('\n');
     while (newline >= 0) {
         QByteArray line = m_lineBuffer.left(newline);

@@ -28,6 +28,9 @@ class IoSignalRouter : public QObject
     Q_PROPERTY(QString lastPollError READ lastPollError NOTIFY lastPollErrorChanged)
     // 每个绑定最新的有效电平（bindingId -> bool），供运行页展示 IO 实时状态
     Q_PROPERTY(QVariantMap inputStates READ inputStates NOTIFY inputStatesChanged)
+    // true 时 pause/resume/stop 不直接驱动执行器，只发请求信号，由状态机页编排动作
+    Q_PROPERTY(bool delegateRuntimeControl READ delegateRuntimeControl
+               WRITE setDelegateRuntimeControl NOTIFY delegateRuntimeControlChanged)
 
 public:
     explicit IoSignalRouter(QObject *parent = nullptr);
@@ -57,6 +60,8 @@ public:
     void setPollIntervalMs(int intervalMs);
     QString lastPollError() const { return m_lastPollError; }
     QVariantMap inputStates() const { return m_inputStates; }
+    bool delegateRuntimeControl() const { return m_delegateRuntimeControl; }
+    void setDelegateRuntimeControl(bool enabled);
     // 已建立信号订阅的连接数量（诊断与测试用）
     int watchedConnectionCount() const { return int(m_watchedConnections.size()); }
 
@@ -67,6 +72,10 @@ signals:
     void pollIntervalMsChanged();
     void lastPollErrorChanged();
     void inputStatesChanged();
+    void delegateRuntimeControlChanged();
+    void pauseRequested(const QString &reason);
+    void resumeRequested();
+    void stopRequested();
     // 某个连接的寄存器读取失败（掉线、超时、协议错误）
     void pollFailed(const QString &connection, const QString &error);
     void bindingsChanged();
@@ -102,7 +111,7 @@ private:
     // 订阅某个连接对象的寄存器读取结果（每个对象只订阅一次）
     void watchConnection(QObject *connection, const QString &name);
     // 取消不再活跃/已销毁连接的订阅，避免悬空指针与串用旧连接名
-    void unwatchConnections(const QStringList &activeNames = QStringList());
+    void unwatchConnections(const QStringList &activeNames);
 
 private slots:
     // 连接对象读取完成：把每个寄存器值按地址推给绑定
@@ -122,6 +131,7 @@ private:
     QObject *m_connectionManager{nullptr};
     QTimer *m_pollTimer{nullptr};
     bool m_polling{false};
+    bool m_delegateRuntimeControl{false};
     int m_pollIntervalMs{200};
     int m_idlePollTicks{0};
     // 已订阅的连接对象 → 连接名称

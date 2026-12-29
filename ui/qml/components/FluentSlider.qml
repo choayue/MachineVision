@@ -7,7 +7,7 @@ pragma ComponentBehavior: Bound
 Slider {
     id: root
 
-    implicitHeight: 32
+    implicitHeight: 34
     focusPolicy: Qt.StrongFocus
     Accessible.role: Accessible.Slider
 
@@ -20,25 +20,36 @@ Slider {
         color: Theme.surfaceMuted
 
         Rectangle {
+            id: filledTrack
             width: root.visualPosition * parent.width
             height: parent.height
             radius: Theme.radiusSmall
             color: Theme.accent
-            Behavior on color { ColorAnimation { duration: Theme.durationFast } }
+
+            // 填充轨随值平滑增长，拖动时不会一格一格跳。
+            Behavior on width { NumberAnimation { duration: Theme.motionFast
+                                                easing.type: Theme.easingStandard } }
+            Behavior on color { ColorAnimation { duration: Theme.motionFast } }
         }
     }
 
     handle: Rectangle {
+        id: sliderHandle
         x: root.leftPadding + root.visualPosition * (root.availableWidth - width)
         y: root.topPadding + root.availableHeight / 2 - height / 2
-        width: 20
-        height: 20
-        radius: 10
+        width: 18
+        height: 18
+        radius: 9
         color: root.pressed ? Theme.accentPressed
                             : root.hovered ? Theme.accentHover : Theme.control
         border.width: 2
         border.color: root.enabled ? Theme.accent : Theme.border
         opacity: root.enabled ? 1.0 : 0.48
+
+        // 手柄位置用减速曲线跟随，避免线性移动显得生硬。
+        Behavior on x { NumberAnimation { duration: Theme.motionFast
+                                          easing.type: Theme.easingStandard } }
+        Behavior on color { ColorAnimation { duration: Theme.motionFast } }
 
         // Fluent two-tone focus ring around the handle.
         Rectangle {
@@ -46,11 +57,9 @@ Slider {
             anchors.margins: -(Theme.focusRingWidth + 1)
             radius: width / 2
             color: "transparent"
-            visible: root.activeFocus
+            visible: root.visualFocus
             border.width: Theme.focusRingWidth
             border.color: Theme.focusRingOuter
         }
-
-        Behavior on color { ColorAnimation { duration: Theme.durationFast } }
     }
 }

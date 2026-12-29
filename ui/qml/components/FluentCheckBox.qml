@@ -6,16 +6,18 @@ pragma ComponentBehavior: Bound
 CheckBox {
     id: root
 
-    implicitHeight: 30
-    spacing: 8
+    implicitHeight: 28
+    spacing: 7
     hoverEnabled: true
+    Accessible.role: Accessible.CheckBox
+    Accessible.name: text
 
     indicator: Rectangle {
         x: root.leftPadding
         y: (root.height - height) / 2
-        width: 18
-        height: 18
-        radius: 3
+        width: 16
+        height: 16
+        radius: Theme.radiusSmall
         // Fluent unchecked box is an outline, not a filled control surface.
         color: root.checked ? Theme.accent
                             : root.hovered ? Theme.controlHover
@@ -26,7 +28,7 @@ CheckBox {
                     : root.hovered ? Theme.textSecondary : Theme.borderStrong
         opacity: root.enabled ? 1.0 : 0.55
 
-        Behavior on color { ColorAnimation { duration: Theme.durationFast } }
+        Behavior on color { ColorAnimation { duration: Theme.motionFast } }
 
         FluentIcon {
             anchors.centerIn: parent
@@ -36,6 +38,13 @@ CheckBox {
             name: "check"
             color: Theme.textOnAccent
             strokeWidth: 2.2
+
+            // 勾选标记从中心展开，配合底色过渡形成 Fluent 的确认反馈。
+            scale: root.checked ? 1.0 : 0.4
+            opacity: root.checked ? 1.0 : 0.0
+            Behavior on scale { NumberAnimation { duration: Theme.motionFast
+                                                easing.type: Theme.easingEnter } }
+            Behavior on opacity { NumberAnimation { duration: Theme.motionFast } }
         }
 
         Rectangle {
@@ -43,7 +52,7 @@ CheckBox {
             anchors.margins: -(Theme.focusRingWidth + 1)
             radius: parent.radius + Theme.focusRingWidth + 1
             color: "transparent"
-            visible: root.activeFocus && root.enabled
+            visible: root.visualFocus && root.enabled
             border.width: Theme.focusRingWidth
             border.color: Theme.focusRingOuter
         }
@@ -54,7 +63,7 @@ CheckBox {
         text: root.text
         color: root.enabled ? Theme.textSecondary : Theme.textMuted
         font.family: Theme.fontFamily
-        font.pixelSize: Theme.fontBody
+        font.pixelSize: Theme.fontBodyLarge
         verticalAlignment: Text.AlignVCenter
         elide: Text.ElideRight
     }

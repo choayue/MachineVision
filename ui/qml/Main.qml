@@ -4,7 +4,7 @@ import com.lcy.language
 import QtQuick.Controls
 import QtQuick.Layouts
 import com.lcy.authManager
-import com.lcy.algorithmManager
+import com.lcy.core
 import "components"
 import "pages"
 pragma ComponentBehavior: Bound
@@ -68,6 +68,8 @@ ApplicationWindow {
             workspaceMainContent.shutdown()
         Logger.setStatus(Language.text("资源回收完成"))
     }
+
+    Component.onDestruction: root.cleanupResources()
 
     Timer {
         id: startupTimer
@@ -153,6 +155,7 @@ ApplicationWindow {
         id: workspaceComponent
 
         ColumnLayout {
+            id: workspaceLayout
             anchors.fill: parent
             spacing: 0
             property alias mainContentRef: mainContent
@@ -163,47 +166,70 @@ ApplicationWindow {
                     root.workspaceMainContent = null
             }
 
-            TopBar {
-                id: topBar
-                activeRecipeName: mainContent.activeRecipeName
-                Layout.fillWidth: true
-                Layout.preferredHeight: 56
-            }
-
-            Rectangle {
-                Layout.fillWidth: true
-                Layout.preferredHeight: 1
-                color: Theme.border
-            }
-
-            MainContent {
-                id: mainContent
+            RowLayout {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-            }
+                spacing: 0
 
-            Rectangle {
-                Layout.fillWidth: true
-                Layout.preferredHeight: 1
-                color: Theme.border
-            }
+                NavigationSidebar {
+                    id: navigationSidebar
+                    currentPage: mainContent.currentPage
+                    activeRecipeName: mainContent.activeRecipeName
+                    recipeManager: mainContent.recipeManagerRef
+                    productionStore: mainContent.productionStoreRef
+                    recipeSwitchEnabled: !mainContent.executionActive
+                    onRecipeSelected: function(recipeId) {
+                        if (root.workspaceMainContent)
+                            root.workspaceMainContent.applyRecipeById(recipeId)
+                    }
+                    Layout.preferredWidth: navigationSidebar.preferredWidth
+                    Layout.fillHeight: true
+                }
 
-            BottomBar {
-                id: bottomBar
-                Layout.fillWidth: true
-                Layout.preferredHeight: 36
-                productionStore: mainContent.productionStoreRef
-                stateMachineRunner: mainContent.stateMachineRunnerRef
-            }
+                Rectangle {
+                    id: contentSurface
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    color: Theme.canvas
+                    border.width: 0
+                    clip: true
 
-            Connections {
-                target: bottomBar
-                function onDiagnosticsRequested() { mainContent.changeIndex(9) }
-            }
+                    ColumnLayout {
+                        anchors.fill: parent
+                        spacing: 0
 
-            Connections {
-                target: topBar
-                function onSwitchPage(index) { mainContent.changeIndex(index) }
+                        MainContent {
+                            id: mainContent
+                            startupPage: typeof initialPageIndex !== "undefined" ? initialPageIndex : -1
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 1
+                            color: Theme.border
+                        }
+
+                        BottomBar {
+                            id: bottomBar
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 28
+                            productionStore: mainContent.productionStoreRef
+                            stateMachineRunner: mainContent.stateMachineRunnerRef
+                        }
+                    }
+
+                    Connections {
+                        target: bottomBar
+                        function onDiagnosticsRequested() { mainContent.changeIndex(9) }
+                    }
+
+                    Connections {
+                        target: navigationSidebar
+                        function onSwitchPage(index) { mainContent.changeIndex(index) }
+                    }
+                }
             }
         }
     }
@@ -223,7 +249,7 @@ ApplicationWindow {
         visible: !root.startupDone || opacity > 0
         opacity: root.startupDone ? 0 : 1
         Behavior on opacity {
-            NumberAnimation { duration: Theme.durationNormal; easing.type: Easing.OutCubic }
+            NumberAnimation { duration: Theme.motionNormal; easing.type: Theme.easingEnter }
         }
     }
 

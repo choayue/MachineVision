@@ -3,6 +3,7 @@
 
 #include <QObject>
 #include <QHash>
+#include <QPointer>
 #include <QtQml/qqmlregistration.h>
 #include <QVariant>
 #include <QList>
@@ -15,6 +16,12 @@ class ConnectionManager : public QObject
     Q_OBJECT
     // 当前所有连接对象的列表
     Q_PROPERTY(QVariantList connections READ connections NOTIFY connectionsChanged)
+    // 内置与已安装 Provider 的连接类型描述符列表
+    Q_PROPERTY(QVariantList connectionTypes READ connectionTypes
+               NOTIFY connectionTypesChanged)
+    // 可选的插件目录服务；使用 QObject 注入，保持连接域不反向依赖相机域。
+    Q_PROPERTY(QObject *pluginManager READ pluginManager WRITE setPluginManager
+               NOTIFY pluginManagerChanged)
     // 最近一次创建连接的失败原因（参数非法/名称重复）
     Q_PROPERTY(QString lastError READ lastError NOTIFY lastErrorChanged)
     // 当前构建是否包含 OPC UA / EtherNet-IP 支持
@@ -30,19 +37,25 @@ public:
     ~ConnectionManager() override;
 
     // 获取当前所有连接对象的列表
-    QVariantList connections() const;
+    Q_INVOKABLE QVariantList connections() const;
+    // 内置与插件连接类型声明描述符列表
+    Q_INVOKABLE QVariantList connectionTypes() const;
+    // 获取指定连接类型的描述符，未知/未启用时返回空 map
+    Q_INVOKABLE QVariantMap connectionTypeInfo(const QString &type) const;
     // 最近一次创建连接的失败原因
     QString lastError() const { return m_lastError; }
-    static bool industrialProtocolsEnabled() {
-#ifdef MACHINEVISION_WITH_INDUSTRIAL_PROTOCOLS
-        return true;
-#else
-        return false;
-#endif
-    }
+    QObject *pluginManager() const { return m_pluginManager; }
+    void setPluginManager(QObject *manager);
+    static bool industrialProtocolsEnabled();
     // 只校验参数是否合法，返回空字符串表示通过；不创建任何对象
     Q_INVOKABLE QString validateParameters(const QString &type,
                                            const QVariantMap &params) const;
+    // 结构化校验连接参数，返回 {ok,error,field,code,message}
+    Q_INVOKABLE QVariantMap validateConnectionParameters(const QString &type,
+                                                         const QVariantMap &params) const;
+    // 补默认值并原样保留未知扩展字段
+    Q_INVOKABLE QVariantMap normalizeConnectionParameters(const QString &type,
+                                                          const QVariantMap &params) const;
     // 探测本机端口是否可连接（用于发现设备模拟器等本地联调工具）
     Q_INVOKABLE bool probeTcpPort(const QString &host, int port,
                                   int timeoutMs = 300) const;
@@ -105,15 +118,40 @@ public:
 signals:
     // 当连接列表发生变更（新增或删除）时发射
     void connectionsChanged();
+    // 当任一连接对象的在线状态改变时发射，供开工资格与诊断实时刷新
+    void connectionStateChanged(const QString &name);
+    // Provider 加载/卸载导致连接类型目录变化
+    void connectionTypesChanged();
+    void pluginManagerChanged();
     // 当最近一次失败原因变化时发射
     void lastErrorChanged();
 
+private slots:
+    void onConnectionConnectedChanged();
+    void onPluginCatalogChanged();
+    void releasePluginConnections();
+
 private:
+    struct ManagedConnection
+    {
+        QPointer<QObject> object;
+        QString providerId;
+        QMetaObject::Connection stateConnection;
+        QMetaObject::Connection destroyedConnection;
+    };
+
     // 设置并广播最近一次失败原因
     void setLastError(const QString &message);
+    void registerConnection(const QString &name, QObject *connection,
+                            const QString &providerId = {});
+    bool removeManagedConnection(const QString &name, bool emitChange);
+    bool hasConnectionContract(QObject *connection, const QString &type,
+                               const QString &name) const;
 
     // 连接对象哈希表，key 为连接名称，value 为连接对象指针
-    QHash<QString, AbstractConnection *> m_connections;
+    QHash<QString, ManagedConnection> m_connections;
+    QHash<QObject *, QString> m_connectionNames;
+    QPointer<QObject> m_pluginManager;
     QString m_lastError;
 };
 

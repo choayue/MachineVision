@@ -16,20 +16,35 @@
 
 namespace {
 
-UA_NodeId parseNodeId(const QString &text)
+UA_NodeId parseNodeId(const QString &text, bool *ok = nullptr)
 {
+    if (ok)
+        *ok = true;
     UA_NodeId id = UA_NODEID_NULL;
     QString value = text.trimmed();
     UA_UInt16 ns = 0;
     if (value.startsWith(QLatin1String("ns="))) {
         const int semicolon = value.indexOf(QLatin1Char(';'));
         if (semicolon > 3) {
-            ns = UA_UInt16(value.mid(3, semicolon - 3).toUInt());
+            bool nsOk = false;
+            ns = UA_UInt16(value.mid(3, semicolon - 3).toUInt(&nsOk));
+            if (!nsOk) {
+                if (ok)
+                    *ok = false;
+                return UA_NODEID_NULL;
+            }
             value = value.mid(semicolon + 1);
         }
     }
     if (value.startsWith(QLatin1String("i="))) {
-        return UA_NODEID_NUMERIC(ns, value.mid(2).toUInt());
+        bool idOk = false;
+        const UA_UInt32 numeric = value.mid(2).toUInt(&idOk);
+        if (!idOk) {
+            if (ok)
+                *ok = false;
+            return UA_NODEID_NULL;
+        }
+        return UA_NODEID_NUMERIC(ns, numeric);
     }
     if (value.startsWith(QLatin1String("s="))) {
         const QByteArray name = value.mid(2).toUtf8();
@@ -83,15 +98,24 @@ bool toUaVariant(const QVariant &input, UA_Variant *output, UA_DataType **alloca
         return UA_Variant_setScalarCopy(output, &value, &UA_TYPES[UA_TYPES_BOOLEAN])
                 == UA_STATUSCODE_GOOD;
     }
-    if (input.typeId() == QMetaType::Int || input.typeId() == QMetaType::Short
-            || input.typeId() == QMetaType::UInt) {
+    if (input.typeId() == QMetaType::Int || input.typeId() == QMetaType::Short) {
         UA_Int32 value = input.toInt();
         return UA_Variant_setScalarCopy(output, &value, &UA_TYPES[UA_TYPES_INT32])
                 == UA_STATUSCODE_GOOD;
     }
-    if (input.typeId() == QMetaType::LongLong || input.typeId() == QMetaType::ULongLong) {
+    if (input.typeId() == QMetaType::UInt) {
+        UA_UInt32 value = input.toUInt();
+        return UA_Variant_setScalarCopy(output, &value, &UA_TYPES[UA_TYPES_UINT32])
+                == UA_STATUSCODE_GOOD;
+    }
+    if (input.typeId() == QMetaType::LongLong) {
         UA_Int64 value = input.toLongLong();
         return UA_Variant_setScalarCopy(output, &value, &UA_TYPES[UA_TYPES_INT64])
+                == UA_STATUSCODE_GOOD;
+    }
+    if (input.typeId() == QMetaType::ULongLong) {
+        UA_UInt64 value = input.toULongLong();
+        return UA_Variant_setScalarCopy(output, &value, &UA_TYPES[UA_TYPES_UINT64])
                 == UA_STATUSCODE_GOOD;
     }
     if (input.typeId() == QMetaType::Double || input.typeId() == QMetaType::Float) {
@@ -161,7 +185,12 @@ public slots:
             emit operationFailed(QStringLiteral("OPC UA 未连接"));
             return;
         }
-        UA_NodeId id = parseNodeId(nodeId);
+        bool idOk = false;
+        UA_NodeId id = parseNodeId(nodeId, &idOk);
+        if (!idOk) {
+            emit operationFailed(QStringLiteral("非法 OPC UA 节点标识：%1").arg(nodeId));
+            return;
+        }
         UA_Variant value;
         UA_Variant_init(&value);
         const UA_StatusCode status = UA_Client_readValueAttribute(m_client, id, &value);
@@ -181,7 +210,12 @@ public slots:
             emit operationFailed(QStringLiteral("OPC UA 未连接"));
             return;
         }
-        UA_NodeId id = parseNodeId(nodeId);
+        bool idOk = false;
+        UA_NodeId id = parseNodeId(nodeId, &idOk);
+        if (!idOk) {
+            emit operationFailed(QStringLiteral("非法 OPC UA 节点标识：%1").arg(nodeId));
+            return;
+        }
         UA_Variant uaValue;
         UA_DataType *allocatedType = nullptr;
         void *allocatedData = nullptr;

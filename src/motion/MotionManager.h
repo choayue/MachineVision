@@ -27,6 +27,8 @@ public:
                                             const QVariantList &points);
     Q_INVOKABLE QVariantMap readPositionsBlocking(const QVariantList &axes);
     void requestStop();
+    // 由管理器在派发新操作前调用，清除上一次遗留的取消标志
+    void clearCancelRequest();
 
 public slots:
     void startOperation(quint64 requestId, const QString &action,
@@ -39,13 +41,18 @@ signals:
                            const QVariantMap &positions);
     void positionsRead(quint64 requestId, bool ok, const QString &message,
                        const QVariantMap &positions);
+    void jogProgress(const QVariantMap &positions);
 
 private:
     QVariantMap executeHome(const QVariant &target, const QVariantList &axes);
     QVariantMap executeMovePoint(const QVariant &target, const QVariantList &axes,
                                  const QVariantList &points);
     QVariantMap executeMoveAxes(const QVariant &target, const QVariantList &axes);
+    QVariantMap executeJog(const QVariant &target, const QVariantList &axes);
     QVariantMap stopAxes(const QVariantList &axes, const QString &message);
+    bool currentAxisPosition(const QVariantMap &axis, double *value, QString *error);
+    bool applyAxisTarget(const QVariantMap &axis, double coordinate, int speedOverride,
+                         QString *error);
     bool writeAxisPosition(const QVariantMap &axis, double value, QString *error);
     bool writeAxisRegister(const QVariantMap &axis, const QString &registerKey,
                            int value, QString *error);
@@ -111,6 +118,10 @@ public:
     Q_INVOKABLE bool homeAxis(const QString &axisId);
     Q_INVOKABLE bool moveToPoint(const QString &pointId);
     Q_INVOKABLE bool moveAxes(const QVariantMap &positions);
+    // 相对点动：step 带方向，speed<=0 使用轴配置速度；continuous=true 时
+    // 持续按步距移动直到 stopAll()，由按住按钮的场景使用。
+    Q_INVOKABLE bool jogAxis(const QString &axisId, double step, double speed,
+                             bool continuous);
     Q_INVOKABLE void stopAll();
     Q_INVOKABLE bool readPositions();
     void requestStopFromAnyThread();

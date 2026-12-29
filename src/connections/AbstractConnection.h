@@ -23,7 +23,7 @@ public:
     explicit AbstractConnection(QObject *parent = nullptr);
 
     // 获取连接名称
-    QString name() const { return m_name; }
+    Q_INVOKABLE QString name() const { return m_name; }
     // 设置连接名称，修改后发射 nameChanged 信号
     void setName(const QString &name);
 

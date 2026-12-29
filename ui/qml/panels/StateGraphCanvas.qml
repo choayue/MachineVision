@@ -11,23 +11,174 @@ import "../logic/StateGraphRouting.js" as GraphRouting
 // 通过 page 属性访问页面模型与交互函数（选中、拖动、迁移）。
 Flickable {
     id: canvasRoot
+    objectName: "stateGraphCanvas"
 
     property var page: null
-
+    // 视图适配：状态图超出视口时按比例缩小以完整展示；缩放不低于可读下限，
+    // 超出下限时用自动平移把选中节点保持在视口内。
+    property real viewScale: 1.0
+    property bool fitPending: false
+    readonly property real fitPadding: 16
+    readonly property real minFitScale: 0.58
+    readonly property string selectedStateId: page ? String(page.selectedStateId || "") : ""
+    readonly property int stateCount: page && page.stateModelRef
+                                     ? page.stateModelRef.count : 0
 
     clip: true
-    contentWidth: graphSurface.width
-    contentHeight: graphSurface.height
+    contentWidth: graphSurface.width * viewScale
+    contentHeight: graphSurface.height * viewScale
     boundsBehavior: Flickable.StopAtBounds
 
-    ScrollBar.horizontal: ScrollBar { policy: ScrollBar.AsNeeded }
-    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+    ScrollBar.horizontal: FluentScrollBar { }
+    ScrollBar.vertical: FluentScrollBar { }
+
+    onWidthChanged: scheduleFit()
+    onHeightChanged: scheduleFit()
+    onStateCountChanged: scheduleFit()
+    onPageChanged: scheduleFit()
+    onSelectedStateIdChanged: {
+        if (selectedStateId !== "") {
+            Qt.callLater(function() {
+                canvasRoot.ensureStateVisible(canvasRoot.selectedStateId)
+            })
+        }
+    }
+    Component.onCompleted: scheduleFit()
+
+    function scheduleFit() {
+        if (fitPending)
+            return
+        fitPending = true
+        Qt.callLater(function() {
+            canvasRoot.fitPending = false
+            canvasRoot.fitToContent()
+        })
+    }
+
+    function contentBounds() {
+        if (!page || !page.stateModelRef || page.stateModelRef.count === 0)
+            return null
+        var bounds = {
+            minX: Infinity, minY: Infinity,
+            maxX: -Infinity, maxY: -Infinity
+        }
+        var states = page.stateModelRef
+        for (var i = 0; i < states.count; ++i) {
+            var state = states.get(i)
+            var x = Number(state.nodeX || 0)
+            var y = Number(state.nodeY || 0)
+            bounds.minX = Math.min(bounds.minX, x)
+            bounds.minY = Math.min(bounds.minY, y)
+            bounds.maxX = Math.max(bounds.maxX, x + GraphRouting.nodeWidth)
+            bounds.maxY = Math.max(bounds.maxY, y + GraphRouting.nodeHeight)
+        }
+        if (page.transitionModelRef) {
+            for (var t = 0; t < page.transitionModelRef.count; ++t) {
+                var route = page.transitionRoute(t)
+                if (!route || !route.points)
+                    continue
+                for (var p = 0; p < route.points.length; ++p) {
+                    var point = route.points[p]
+                    bounds.minX = Math.min(bounds.minX, point.x)
+                    bounds.minY = Math.min(bounds.minY, point.y)
+                    bounds.maxX = Math.max(bounds.maxX, point.x)
+                    bounds.maxY = Math.max(bounds.maxY, point.y)
+                }
+            }
+        }
+        // 迁移标签画在竖直段右侧/水平段上方，预留文字宽度与呼吸空间。
+        bounds.maxX += 28
+        bounds.minY -= 16
+        return bounds
+    }
+
+    function clampContentX(value, scale) {
+        var maxX = Math.max(0, graphSurface.width * scale - width)
+        return Math.max(0, Math.min(maxX, value))
+    }
+
+    function clampContentY(value, scale) {
+        var maxY = Math.max(0, graphSurface.height * scale - height)
+        return Math.max(0, Math.min(maxY, value))
+    }
+
+    function centerOnBounds(bounds, scale) {
+        if (!bounds || width <= 0 || height <= 0)
+            return
+        var scaledWidth = (bounds.maxX - bounds.minX) * scale
+        var scaledHeight = (bounds.maxY - bounds.minY) * scale
+        var targetX = bounds.minX * scale + (scaledWidth - width) / 2
+        var targetY = bounds.minY * scale + (scaledHeight - height) / 2
+        contentX = clampContentX(targetX, scale)
+        contentY = clampContentY(targetY, scale)
+    }
+
+    function fitToContent() {
+        if (width <= 0 || height <= 0)
+            return
+        var bounds = contentBounds()
+        if (!bounds) {
+            viewScale = 1.0
+            contentX = 0
+            contentY = 0
+            return
+        }
+        var boundsWidth = Math.max(1, bounds.maxX - bounds.minX)
+        var boundsHeight = Math.max(1, bounds.maxY - bounds.minY)
+        var availWidth = Math.max(40, width - fitPadding * 2)
+        var availHeight = Math.max(40, height - fitPadding * 2)
+        var scale = Math.min(1.0, availWidth / boundsWidth, availHeight / boundsHeight)
+        scale = Math.max(minFitScale, Math.floor(scale * 100) / 100)
+        viewScale = scale
+        centerOnBounds(bounds, scale)
+        // 缩放被下限截断时图仍大于视口：把当前选中节点拉回可见区域。
+        if (boundsWidth * scale > width + 0.5
+                || boundsHeight * scale > height + 0.5) {
+            if (selectedStateId !== "")
+                ensureStateVisible(selectedStateId)
+        }
+    }
+
+    function ensureStateVisible(stateId) {
+        if (!page || stateId === "" || width <= 0 || height <= 0)
+            return
+        var states = page.stateModelRef
+        if (!states)
+            return
+        var state = null
+        for (var i = 0; i < states.count; ++i) {
+            if (states.get(i).stateId === stateId) {
+                state = states.get(i)
+                break
+            }
+        }
+        if (!state)
+            return
+        var margin = 24
+        var left = Number(state.nodeX || 0) * viewScale
+        var top = Number(state.nodeY || 0) * viewScale
+        var right = left + GraphRouting.nodeWidth * viewScale
+        var bottom = top + GraphRouting.nodeHeight * viewScale
+        var targetX = contentX
+        if (right > contentX + width - margin)
+            targetX = right - width + margin
+        else if (left < contentX + margin)
+            targetX = left - margin
+        var targetY = contentY
+        if (bottom > contentY + height - margin)
+            targetY = bottom - height + margin
+        else if (top < contentY + margin)
+            targetY = top - margin
+        contentX = clampContentX(targetX, viewScale)
+        contentY = clampContentY(targetY, viewScale)
+    }
 
     Item {
         id: graphSurface
         width: 2200
         height: 1400
-        scale: 1
+        transformOrigin: Item.TopLeft
+        scale: canvasRoot.viewScale
 
         Rectangle {
             anchors.fill: parent
@@ -62,10 +213,14 @@ Flickable {
             z: 1
 
             property int graphRevision: canvasRoot.page.revision
+            // 画布随视图缩放时反向补偿字号与线宽，保证迁移标签和箭头在屏幕上
+            // 仍保持可读尺寸，而不是跟着节点一起缩小到看不清。
+            property real viewScale: canvasRoot.viewScale
             // Canvas 不会自动响应 Theme.darkMode 的颜色变化，必须显式重绘，
             // 否则切换主题后会保留上一套主题的网格/连线颜色。
             property bool themeDarkMode: Theme.darkMode
             onGraphRevisionChanged: requestPaint()
+            onViewScaleChanged: requestPaint()
             onThemeDarkModeChanged: requestPaint()
             Component.onCompleted: requestPaint()
 
@@ -73,20 +228,11 @@ Flickable {
                 var ctx = getContext("2d")
                 ctx.clearRect(0, 0, width, height)
 
-                // 网格背景
-                ctx.strokeStyle = Theme.graphGrid
-                ctx.lineWidth = 1
-                for (var gx = 0; gx < width; gx += 36) {
-                    ctx.beginPath()
-                    ctx.moveTo(gx, 0)
-                    ctx.lineTo(gx, height)
-                    ctx.stroke()
-                }
-                for (var gy = 0; gy < height; gy += 36) {
-                    ctx.beginPath()
-                    ctx.moveTo(0, gy)
-                    ctx.lineTo(width, gy)
-                    ctx.stroke()
+                // Mission Control 点阵背景：只保留低对比参考点，避免线网喧宾夺主。
+                ctx.fillStyle = Theme.graphGrid
+                for (var gy = 12; gy < height; gy += 24) {
+                    for (var gx = 12; gx < width; gx += 24)
+                        ctx.fillRect(gx, gy, 1.4, 1.4)
                 }
 
                 for (var i = 0; i < canvasRoot.page.transitionModelRef.count; ++i) {
@@ -97,11 +243,12 @@ Flickable {
                     var points = route.points
                     var selected = transition.transitionId === canvasRoot.page.selectedTransitionId
                     var highlight = canvasRoot.page.connectFromId === transition.fromState
+                    var inverseScale = 1 / Math.max(0.1, canvasRoot.viewScale)
 
                     ctx.strokeStyle = selected ? Theme.warning
                         : (highlight ? Theme.accent : Theme.borderStrong)
                     ctx.fillStyle = ctx.strokeStyle
-                    ctx.lineWidth = selected ? 2.5 : 1.5
+                    ctx.lineWidth = (selected ? 2.5 : 1.5) * inverseScale
                     ctx.beginPath()
                     ctx.moveTo(points[0].x, points[0].y)
                     for (var p = 1; p < points.length; ++p)
@@ -112,7 +259,7 @@ Flickable {
                     var last = points[points.length - 1]
                     var prev = points[points.length - 2]
                     var angle = Math.atan2(last.y - prev.y, last.x - prev.x)
-                    var arrowSize = 8
+                    var arrowSize = 8 * inverseScale
                     ctx.beginPath()
                     ctx.moveTo(last.x, last.y)
                     ctx.lineTo(last.x - arrowSize * Math.cos(angle - Math.PI / 6),
@@ -123,8 +270,23 @@ Flickable {
                     ctx.fill()
 
                     var label = GraphRouting.labelPosition(route)
-                    ctx.font = "11px sans-serif"
+                    var fontSize = Math.max(Theme.fontCaption,
+                                            Math.round(Theme.fontCaption * inverseScale))
+                    ctx.font = fontSize + 'px "' + Theme.fontFamily + '"'
                     ctx.fillStyle = selected ? Theme.warning : Theme.textSecondary
+                    const labelWidth = ctx.measureText(transition.eventName).width
+                    if (route.orientation === "horizontal"
+                            && Math.abs(points[1].y - points[2].y) < 0.5) {
+                        const left = Math.min(points[0].x, points[3].x)
+                        const right = Math.max(points[0].x, points[3].x)
+                        if (labelWidth + 8 * inverseScale <= right - left) {
+                            label.x = (left + right - labelWidth) / 2
+                        } else {
+                            label.x = left + 4 * inverseScale
+                            label.y = points[0].y - GraphRouting.nodeHeight / 2
+                                      - 8 * inverseScale
+                        }
+                    }
                     ctx.fillText(transition.eventName, label.x, label.y)
                 }
             }
@@ -192,10 +354,17 @@ Flickable {
 
         Menu {
             id: transitionMenu
-            width: 160
+            width: 188
             padding: 4
 
-            MenuItem {
+            background: Rectangle {
+                color: Theme.surfaceRaised
+                radius: Theme.radiusXLarge
+                border.width: 1
+                border.color: Theme.borderStrong
+            }
+
+            FluentMenuItem {
                 text: Language.text("删除迁移")
                 enabled: transitionHitArea.contextTransitionIndex >= 0
                 onClicked: {
@@ -206,7 +375,7 @@ Flickable {
                     }
                 }
             }
-            MenuItem {
+            FluentMenuItem {
                 text: Language.text("恢复默认连线路径")
                 enabled: transitionHitArea.contextTransitionIndex >= 0
                 onClicked: {
@@ -244,7 +413,7 @@ Flickable {
                     opacity: routeHover.containsMouse
                              || canvasRoot.page.selectedTransitionId === routeHandle.transitionId
                              ? 0.35 : 0.0
-                    radius: 3
+                    radius: Theme.controlRadius
                 }
 
                 MouseArea {
@@ -320,12 +489,14 @@ Flickable {
             }
         }
 
-        Label {
-            anchors.centerIn: parent
-            visible: canvasRoot.page.stateModelRef.count === 0
-            text: Language.text("还没有状态")
-            color: Theme.textMuted
-            font.pixelSize: 14
+        FluentEmptyState {
+            x: canvasRoot.contentX + Math.max(0, (canvasRoot.width - width) / 2)
+            y: canvasRoot.contentY + Math.max(0, (canvasRoot.height - height) / 2)
+            width: Math.min(380, Math.max(0, canvasRoot.width - 48))
+            visible: canvasRoot.page && canvasRoot.page.stateModelRef.count === 0
+            iconName: "state"
+            title: Language.text("还没有状态")
+            description: Language.text("点击「新增状态」添加第一个状态节点")
         }
     }
 }

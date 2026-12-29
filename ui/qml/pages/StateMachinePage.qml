@@ -5,12 +5,13 @@ import com.lcy.language
 import com.lcy.theme
 import QtQuick.Controls
 import QtQuick.Layouts
-import com.lcy.algorithmManager
-import com.lcy.executionManager
+import com.lcy.core
 import "../components"
 import "../panels"
+import "../dialogs"
 import "../logic/StateMachineDocuments.js" as Docs
 import "../logic/StateGraphRouting.js" as GraphRouting
+import "../logic/DefaultWorkspace.js" as DefaultWorkspace
 
 Item {
     id: root
@@ -28,6 +29,14 @@ Item {
     property bool connectMode: false
     property string connectFromId: ""
     property bool dirty: false
+    // 运行页当前可用的图像窗口数，用于把状态绑定到 AlgoN 脚本。
+    property int imageWindowCount: 0
+
+    // 关闭应用/切换账号时，未保存的状态机草稿自动落盘
+    Component.onDestruction: {
+        if (dirty)
+            saveMachine()
+    }
     // 最近一次校验结果：[{text, blocking}]
     property var validationIssues: []
     property int revision: 0
@@ -38,9 +47,18 @@ Item {
     property var inspectionStore: null
     property var connectionManager: null
     property var motionManager: null
+    property var cameraManager: null
     property var ioBindings: []
     // 状态驱动 IO 输出映射：进入状态写激活值，离开写复位值
     property var ioOutputs: []
+    signal requestIoManagement()
+    // 运行控制伪状态的进入/退出动作。stop=停止(暂停)，resume=恢复运行
+    property var controlActions: ({ stopEntry: "", stopExit: "",
+                                    resumeEntry: "", resumeExit: "" })
+    // 工件生命周期策略由状态机文档承载，编辑保存时必须原样保留。
+    property var cyclePolicy: ({})
+    property var controlQueue: []
+    property var controlCompletion: null
     property string motionActionType: "movePoint"
     property string motionAxisId: "X"
     property string motionPointId: ""
@@ -62,6 +80,21 @@ Item {
     // 流程版本管理：保存时自动备份，允许回滚
     property var versionEntries: []
     property int motionRevision: 0
+    property int cameraRevision: 0
+
+    readonly property var arrayCameraNames: {
+        cameraRevision
+        if (!cameraManager || typeof cameraManager.cameraNames !== "function")
+            return []
+        var names = cameraManager.cameraNames() || []
+        var result = []
+        for (var i = 0; i < names.length; ++i) {
+            var name = String(names[i] === undefined || names[i] === null ? "" : names[i]).trim()
+            if (name !== "" && result.indexOf(name) < 0)
+                result.push(name)
+        }
+        return result
+    }
 
     ListModel { id: stateModel }
     ListModel { id: transitionModel }
@@ -71,6 +104,54 @@ Item {
     readonly property var transitionModelRef: transitionModel
 
     component EditorButton: FluentActionButton {
+    }
+
+    component ToolbarAction: EditorButton {
+        property string actionKey: ""
+        objectName: "stateMachineToolbarAction_" + actionKey
+        label: root.toolbarActionLabel(actionKey)
+        iconName: root.toolbarActionIcon(actionKey)
+        visible: root.toolbarActionVisible(actionKey)
+        selected: root.toolbarActionSelected(actionKey)
+        danger: root.toolbarActionDanger(actionKey)
+        onClicked: root.handleToolbarAction(actionKey)
+    }
+
+    component FlowNameField: FluentTextField {
+        Layout.preferredWidth: 180
+        Layout.preferredHeight: 32
+        compact: true
+        text: root.machineName
+        placeholderText: Language.text("流程名称")
+        accessibleLabel: Language.text("流程名称")
+        onTextEdited: {
+            root.machineName = text
+            root.dirty = true
+        }
+    }
+
+    component DirtyIndicator: RowLayout {
+        visible: root.dirty
+        spacing: 5
+
+        FluentStateMark {
+            Layout.alignment: Qt.AlignVCenter
+            size: 9
+            status: "busy"
+        }
+        Label {
+            text: Language.text("未保存")
+            color: Theme.warning
+            font.family: Theme.fontFamily
+            font.pixelSize: Theme.fontCaption
+            font.weight: Font.DemiBold
+        }
+    }
+
+    component ToolbarDivider: Rectangle {
+        Layout.preferredWidth: 1
+        Layout.preferredHeight: 18
+        color: Theme.border
     }
 
     // 迁移连线的正交路径（画布绘制与拖动共用；纯计算，测试可直接调用）
@@ -156,13 +237,40 @@ Item {
     function resumeExecution() {
         if (!executionController)
             return false
+        if (controlCompletion)
+            return false
+        if (executionController.emergencyStopActive) {
+            statusText = Language.text("急停已锁存，请先复位")
+            return false
+        }
         if (executionController.resumeBlocked) {
             resumeAlertsDialog.open()
             return false
         }
-        root.executionController.requestResume()
-        statusText = "流程已恢复执行"
+        var steps = []
+        if (controlActions.stopExit)
+            steps.push({ purpose: "stopExit", action: controlActions.stopExit })
+        if (controlActions.resumeEntry)
+            steps.push({ purpose: "resumeEntry", action: controlActions.resumeEntry })
+        runControlSequence(steps, function(ok, message) {
+            if (!ok) {
+                statusText = "恢复动作失败：" + (message || "未知错误")
+                Logger.logError(statusText)
+                return
+            }
+            root.executionController.requestResume()
+            statusText = "流程已恢复执行"
+        })
         return true
+    }
+
+    function confirmResumeAlerts() {
+        if (!executionController)
+            return false
+        Logger.clearAlerts()
+        executionController.clearResumeGuard()
+        resumeAlertsDialog.close()
+        return resumeExecution()
     }
 
     function togglePause() {
@@ -171,9 +279,63 @@ Item {
         if (executionPaused) {
             resumeExecution()
         } else {
-            executionController.requestPause("操作员停止")
-            statusText = "流程已停止，按「运行」继续"
+            requestPauseWithActions("操作员停止")
         }
+    }
+
+    function requestPauseWithActions(reason) {
+        if (!executionController || controlCompletion)
+            return false
+        // 安全优先：先暂停执行器，再异步执行灯/IO 等控制动作。
+        executionController.requestPause(reason || "操作员停止")
+        var steps = []
+        if (controlActions.resumeExit)
+            steps.push({ purpose: "resumeExit", action: controlActions.resumeExit })
+        if (controlActions.stopEntry)
+            steps.push({ purpose: "stopEntry", action: controlActions.stopEntry })
+        runControlSequence(steps, function(ok, message) {
+            statusText = ok ? "流程已停止，按「运行」继续"
+                            : "流程已停止；控制动作失败：" + (message || "未知错误")
+            if (!ok)
+                Logger.logError(statusText)
+        })
+        return true
+    }
+
+    function runControlSequence(steps, completion) {
+        controlQueue = (steps || []).slice()
+        controlCompletion = completion
+        runNextControlAction()
+    }
+
+    function runNextControlAction() {
+        while (controlQueue.length > 0) {
+            var step = controlQueue.shift()
+            if (!step.action || String(step.action).trim() === "")
+                continue
+            if (!stateMachineRunner || !stateMachineRunner.loaded) {
+                finishControlSequence(false, "状态机未加载")
+                return
+            }
+            if (!stateMachineRunner.runControlAction(step.purpose, step.action)) {
+                finishControlSequence(false, "控制动作启动失败")
+                return
+            }
+            return
+        }
+        finishControlSequence(true, "")
+    }
+
+    function finishControlSequence(ok, message) {
+        controlQueue = []
+        var completion = controlCompletion
+        controlCompletion = null
+        if (completion)
+            completion(ok, message)
+    }
+
+    function openControlActions() {
+        controlActionsDialog.openWith(controlActions, cameraManager)
     }
 
     function runtimeSnapshotPath() {
@@ -355,6 +517,8 @@ Item {
             parallel: false,
             timeoutMs: 0,
             timeoutEvent: "",
+            windowScriptIndex: -1,
+            windowScriptDoneEvent: "inspected",
             arrayEnabled: false,
             arrayStartX: 0,
             arrayStartY: 0,
@@ -370,7 +534,7 @@ Item {
             arrayLinksJson: "[]",
             arraySettleMs: 150,
             arrayMoveAction: "",
-            arrayCaptureAction: "capture(\"camera1\")",
+            arrayCaptureAction: defaultArrayCaptureAction(),
             arrayFailurePolicy: "continue",
             arrayImagePrefix: "capture"
         })
@@ -448,33 +612,105 @@ Item {
 
     // 给迁移检查器的"起始状态"下拉框使用：显示标题，值保留真实状态 id
     function transitionFromEntries() {
+        revision   // 重命名状态后下拉刷新
         var entries = [{ id: "*", title: Language.text("任意状态") }]
+        var currentFrom = ""
+        var transitionIndex = transitionIndexFor(selectedTransitionId)
+        if (transitionIndex >= 0)
+            currentFrom = String(transitionModel.get(transitionIndex).fromState || "")
         for (var i = 0; i < stateModel.count; ++i) {
             var state = stateModel.get(i)
             entries.push({ id: state.stateId, title: state.title || state.stateId })
+        }
+        if (currentFrom !== "" && currentFrom !== "*") {
+            var fromFound = false
+            for (var fromIndex = 0; fromIndex < entries.length; ++fromIndex) {
+                if (entries[fromIndex].id === currentFrom) {
+                    fromFound = true
+                    break
+                }
+            }
+            if (!fromFound) {
+                entries.push({
+                    id: currentFrom,
+                    title: Language.text("不可用") + " · " + currentFrom
+                })
+            }
         }
         return entries
     }
 
     function parentStateEntries() {
+        revision
         var entries = [{ id: "", title: Language.text("无（根状态）") }]
+        var selectedIndex = stateIndexFor(selectedStateId)
+        var currentParent = selectedIndex >= 0
+                ? String(stateModel.get(selectedIndex).parentId || "") : ""
+        var parentFound = currentParent === ""
         for (var i = 0; i < stateModel.count; ++i) {
             var state = stateModel.get(i)
             if (state.stateId === selectedStateId)
                 continue
             entries.push({ id: state.stateId, title: state.title || state.stateId })
+            if (state.stateId === currentParent)
+                parentFound = true
+        }
+        if (!parentFound) {
+            entries.push({
+                id: currentParent,
+                title: Language.text("不可用") + " · " + currentParent
+            })
         }
         return entries
     }
 
     function initialChildEntries() {
+        revision
         var entries = []
+        var selectedIndex = stateIndexFor(selectedStateId)
+        var currentInitial = selectedIndex >= 0
+                ? String(stateModel.get(selectedIndex).initialChildId || "") : ""
+        var initialFound = currentInitial === ""
         for (var i = 0; i < stateModel.count; ++i) {
             var state = stateModel.get(i)
-            if (state.parentId === selectedStateId)
+            if (state.parentId === selectedStateId) {
                 entries.push({ id: state.stateId, title: state.title || state.stateId })
+                if (state.stateId === currentInitial)
+                    initialFound = true
+            }
+        }
+        if (!initialFound) {
+            entries.push({
+                id: currentInitial,
+                title: Language.text("不可用") + " · " + currentInitial
+            })
         }
         return entries
+    }
+
+    // 事件在迁移的「事件」字段中创建；其余位置只引用这里返回的既有事件。
+    // 同时保留旧文档中只出现在 timeoutEvent 的事件名，避免打开后静默丢失。
+    function eventNameOptions() {
+        revision
+        var result = []
+        function appendEvent(raw) {
+            var value = String(raw || "").trim()
+            if (value === "" || result.indexOf(value) >= 0)
+                return
+            result.push(value)
+        }
+        for (var i = 0; i < transitionModel.count; ++i)
+            appendEvent(transitionModel.get(i).eventName)
+        for (var stateIndex = 0; stateIndex < stateModel.count; ++stateIndex)
+            appendEvent(stateModel.get(stateIndex).timeoutEvent)
+        return result
+    }
+
+    function defaultArrayCaptureAction() {
+        var names = arrayCameraNames
+        if (names.length === 0)
+            return ""
+        return arrayScanDialog.captureActionForCamera(names[0])
     }
 
     // 复制选中状态：标题/坐标稍作偏移，动作与阵列配置一并带过去
@@ -552,13 +788,13 @@ Item {
             if (dx < minDx) {
                 minDx = dx
                 bestX = Number(other.nodeX)
-                guideX = Number(other.nodeX) + 92
+                guideX = Number(other.nodeX) + GraphRouting.nodeWidth / 2
             }
             var dy = Math.abs(Number(other.nodeY) - y)
             if (dy < minDy) {
                 minDy = dy
                 bestY = Number(other.nodeY)
-                guideY = Number(other.nodeY) + 41
+                guideY = Number(other.nodeY) + GraphRouting.nodeHeight / 2
             }
         }
         if (minDx > threshold) {
@@ -590,7 +826,11 @@ Item {
     }
 
     function setStateField(field, value) {
-        var index = stateIndexFor(selectedStateId)
+        setStateFieldFor(selectedStateId, field, value)
+    }
+
+    function setStateFieldFor(stateId, field, value) {
+        var index = stateIndexFor(stateId)
         if (index < 0)
             return
         var current = stateModel.get(index)[field]
@@ -601,7 +841,11 @@ Item {
     }
 
     function setTransitionField(field, value) {
-        var index = transitionIndexFor(selectedTransitionId)
+        setTransitionFieldFor(selectedTransitionId, field, value)
+    }
+
+    function setTransitionFieldFor(transitionId, field, value) {
+        var index = transitionIndexFor(transitionId)
         if (index < 0)
             return
         var current = transitionModel.get(index)[field]
@@ -612,6 +856,7 @@ Item {
     }
 
     function selectedStateValue(field, fallback) {
+        revision   // 建立依赖：编辑/切换后重新求值，避免阵列/并行 UI 陈旧
         var index = stateIndexFor(selectedStateId)
         if (index < 0 || stateModel.get(index)[field] === undefined)
             return fallback
@@ -713,8 +958,11 @@ Item {
             return result
         var connections = connectionManager.connections || []
         for (var i = 0; i < connections.length; ++i) {
-            var name = connections[i].name || ""
-            if (name !== "")
+            var connection = connections[i] || {}
+            var type = String(connection.connectionType || "").toLowerCase()
+            var name = connection.name || ""
+            if (name !== "" && (type === "modbustcp" || type === "modbusrtu"
+                                || typeof connection.writeRegisters === "function"))
                 result.push(name)
         }
         return result
@@ -875,32 +1123,45 @@ Item {
     function runMotionPreview() {
         if (!motionManager)
             return
+        var accepted = false
         if (motionActionType === "homeAll")
-            motionManager.homeAll()
+            accepted = motionManager.homeAll()
         else if (motionActionType === "homeAxis" && motionAxisId !== "")
-            motionManager.homeAxis(motionAxisId)
+            accepted = motionManager.homeAxis(motionAxisId)
         else if (motionActionType === "movePoint" && motionPointId !== "")
-            motionManager.moveToPoint(motionPointId)
+            accepted = motionManager.moveToPoint(motionPointId)
         else if (motionActionType === "moveAxes")
-            motionManager.moveAxes(selectedMotionAxisTargets())
-        else if (motionActionType === "stopMotion")
+            accepted = motionManager.moveAxes(selectedMotionAxisTargets())
+        else if (motionActionType === "stopMotion") {
             motionManager.stopAll()
-        else {
+            accepted = true
+        } else {
             statusText = "没有可执行的运动动作"
+            return
+        }
+        if (!accepted) {
+            var reason = String(motionManager.lastError || "")
+            statusText = Language.text("运动预览启动失败：")
+                    + (reason !== "" ? reason : Language.text("启动失败"))
+            Logger.logWarning(statusText)
             return
         }
         statusText = "正在执行运动预览：" + motionActionCode()
     }
 
-    function openIoMapping() {
-        ioMappingDialog.openWith(ioBindings, ioConnectionNames())
-    }
-
-    function applyIoBindings(bindings) {
+    function applyIoBindings(bindings, persist) {
         ioBindings = bindings || []
         if (ioRouter)
             ioRouter.setBindings(ioBindings)
-        markDirty("IO 语义映射已更新")
+        revision += 1
+        if (persist !== false && !persistIoConfiguration()) {
+            statusText = "IO 输入映射保存失败：" + machinePath()
+            Logger.logError(statusText)
+            return false
+        }
+        if (persist !== false)
+            statusText = "IO 输入映射已保存"
+        return true
     }
 
     function stateIdOptions() {
@@ -910,28 +1171,79 @@ Item {
         return ids
     }
 
-    function openIoOutputs() {
-        ioOutputDialog.openWith(ioOutputs, stateIdOptions(), ioConnectionNames())
-    }
-
     function writeIoOutput(output, active) {
-        if (!connectionManager || !output || output.stateId === "")
-            return
-        var conn = connectionManager.connection(output.connection)
+        if (!connectionManager)
+            return {ok: false, error: Language.text("连接管理器不可用")}
+        if (!output)
+            return {ok: false, error: Language.text("输出映射无效")}
+        if (String(output.stateId || "") === "")
+            return {ok: false, error: Language.text("输出映射缺少状态")}
+        var connectionName = String(output.connection || "").trim()
+        if (connectionName === "")
+            return {ok: false, error: Language.text("未配置输出连接")}
+        var conn = connectionManager.connection(connectionName)
         if (!conn)
-            return
-        var text = String(active ? output.activeValue : output.inactiveValue)
-        var number = Number(text)
-        if (isNaN(number))
-            number = (text === "true" || text === "1") ? 1 : 0
-        if (output.region === "coil" && conn.writeCoils)
-            conn.writeCoils(Number(output.target), [number])
-        else if (output.region === "opcua" && conn.writeNode)
-            conn.writeNode(String(output.target), text)
-        else if (output.region === "ethernetip" && conn.writeTag)
-            conn.writeTag(String(output.target), number)
-        else if (conn.writeHoldingRegister)
-            conn.writeHoldingRegister(Number(output.target), number)
+            return {ok: false, error: Language.text("连接不存在：") + connectionName}
+        if (conn.connected !== true)
+            return {ok: false, error: Language.text("连接未建立：") + connectionName}
+
+        var region = String(output.region || "holding")
+        var targetText = String(output.target !== undefined ? output.target
+                : (output.address !== undefined ? output.address : "")).trim()
+        var valueText = String(active ? output.activeValue : output.inactiveValue).trim()
+
+        if (region === "holding" || region === "") {
+            if (typeof conn.writeHoldingRegister !== "function")
+                return {ok: false, error: Language.text("输出区域与连接不匹配：") + region
+                        + " / " + connectionName}
+            var register = Number(targetText)
+            if (targetText === "" || !isFinite(register) || register < 0 || register > 65535
+                    || Math.floor(register) !== register)
+                return {ok: false, error: Language.text("保持寄存器地址必须是 0-65535 的整数")}
+            var registerValue = Number(valueText)
+            if (valueText === "" || !isFinite(registerValue) || registerValue < 0
+                    || registerValue > 65535 || Math.floor(registerValue) !== registerValue)
+                return {ok: false, error: Language.text("保持寄存器值必须是 0-65535 的整数")}
+            conn.writeHoldingRegister(register, registerValue)
+            return {ok: true, error: ""}
+        }
+        if (region === "coil") {
+            if (typeof conn.writeCoils !== "function")
+                return {ok: false, error: Language.text("输出区域与连接不匹配：") + region
+                        + " / " + connectionName}
+            var coilAddress = Number(targetText)
+            if (targetText === "" || !isFinite(coilAddress) || coilAddress < 0
+                    || coilAddress > 65535 || Math.floor(coilAddress) !== coilAddress)
+                return {ok: false, error: Language.text("线圈地址必须是 0-65535 的整数")}
+            var lowerValue = valueText.toLowerCase()
+            var coilValue = (lowerValue === "true" || lowerValue === "1") ? 1
+                    : (lowerValue === "false" || lowerValue === "0") ? 0 : NaN
+            if (isNaN(coilValue))
+                return {ok: false, error: Language.text("线圈值必须是 0/1 或 true/false")}
+            conn.writeCoils(coilAddress, [coilValue])
+            return {ok: true, error: ""}
+        }
+        if (region === "opcua") {
+            if (typeof conn.writeNode !== "function")
+                return {ok: false, error: Language.text("输出区域与连接不匹配：") + region
+                        + " / " + connectionName}
+            if (targetText === "")
+                return {ok: false, error: Language.text("OPC UA 节点 ID 不能为空")}
+            conn.writeNode(targetText, valueText)
+            return {ok: true, error: ""}
+        }
+        if (region === "ethernetip") {
+            if (typeof conn.writeTag !== "function")
+                return {ok: false, error: Language.text("输出区域与连接不匹配：") + region
+                        + " / " + connectionName}
+            if (targetText === "")
+                return {ok: false, error: Language.text("EtherNet/IP 标签不能为空")}
+            var numericValue = Number(valueText)
+            var payload = valueText !== "" && isFinite(numericValue) ? numericValue : valueText
+            conn.writeTag(targetText, payload)
+            return {ok: true, error: ""}
+        }
+        return {ok: false, error: Language.text("不支持的输出区域：") + region}
     }
 
     function refreshOutputsForActiveStates() {
@@ -947,11 +1259,43 @@ Item {
             writeIoOutput(ioOutputs[i], false)
     }
 
-    function applyIoOutputs(outputs) {
+    function applyIoOutputs(outputs, persist) {
         ioOutputs = outputs || []
-        markDirty("IO 输出映射已更新")
+        revision += 1
         if (stateMachineRunner && stateMachineRunner.running)
             refreshOutputsForActiveStates()
+        if (persist !== false && !persistIoConfiguration()) {
+            statusText = "IO 输出映射保存失败：" + machinePath()
+            Logger.logError(statusText)
+            return false
+        }
+        if (persist !== false)
+            statusText = "IO 输出映射已保存"
+        return true
+    }
+
+    // IO 页保存时只替换磁盘文档里的 IO 字段；尚未保存的状态图草稿不随 IO 编辑落盘。
+    // 文件不存在或损坏时退回当前文档，保证首次配置也能写入。
+    function persistIoConfiguration() {
+        var document = null
+        var text = FileConfig.readFile(machinePath())
+        if (text !== "") {
+            try {
+                document = JSON.parse(text)
+            } catch (error) {
+                document = null
+            }
+        }
+        if (!document || typeof document !== "object")
+            document = machineDocument()
+        document.version = Number(document.version || 7)
+        document.ioSignals = ioBindings || []
+        document.ioOutputs = ioOutputs || []
+        return FileConfig.writeFile(machinePath(), JSON.stringify(document, null, 2))
+    }
+
+    function openIoManagement() {
+        requestIoManagement()
     }
 
     function setInitialState() {
@@ -996,14 +1340,16 @@ Item {
                 nodeX: item.x,
                 nodeY: item.y,
                 entryAction: item.id === "running"
-                             ? "setResult(\"io.green\", true)" : "",
+                             ? "setResult(\"running\", true)" : "",
                 exitAction: item.id === "running"
-                            ? "setResult(\"io.green\", false)" : "",
+                            ? "setResult(\"running\", false)" : "",
                 parentId: "",
                 initialChildId: "",
                 parallel: false,
                 timeoutMs: 0,
                 timeoutEvent: "",
+                windowScriptIndex: -1,
+                windowScriptDoneEvent: "inspected",
                 arrayEnabled: false,
                 arrayStartX: 0,
                 arrayStartY: 0,
@@ -1019,7 +1365,7 @@ Item {
                 arrayLinksJson: "[]",
                 arraySettleMs: 150,
                 arrayMoveAction: "",
-                arrayCaptureAction: "capture(\"camera1\")",
+                arrayCaptureAction: defaultArrayCaptureAction(),
                 arrayFailurePolicy: "continue",
                 arrayImagePrefix: "capture"
             })
@@ -1032,23 +1378,23 @@ Item {
         transitionModel.append({
             transitionId: "transition2", fromState: "ready", toState: "running",
             eventName: "cycleStart", condition: "",
-            action: "setResult(\"io.yellow\", false)",
+            action: "setResult(\"cycleStart\", true)",
             routeOffset: 0
         })
         transitionModel.append({
             transitionId: "transition3", fromState: "running", toState: "fault",
-            eventName: "fault", condition: "", action: "setResult(\"io.red\", true)",
+            eventName: "fault", condition: "", action: "setResult(\"fault\", true)",
             routeOffset: 0
         })
         transitionModel.append({
             transitionId: "transition4", fromState: "fault", toState: "idle",
-            eventName: "reset", condition: "", action: "setResult(\"io.red\", false)",
+            eventName: "reset", condition: "", action: "setResult(\"fault\", false)",
             routeOffset: 0
         })
         transitionModel.append({
             transitionId: "transition5", fromState: "running", toState: "estopped",
             eventName: "emergencyStop", condition: "",
-            action: "setResult(\"motion.stopped\", true)",
+            action: "stopMotion()",
             routeOffset: 0
         })
         transitionModel.append({
@@ -1060,6 +1406,7 @@ Item {
         activeStateId = "idle"
         selectedStateId = "idle"
         selectedTransitionId = ""
+        cyclePolicy = ({})
         revision += 1
         dirty = true
         statusText = "已载入示例流程"
@@ -1075,14 +1422,14 @@ Item {
     function loadMachine() {
         var text = FileConfig.readFile(machinePath())
         if (text === "") {
-            // 首次运行：用内置的最简示例（单轴取图检测）作为默认状态机，
-            // 打开状态机页即可直接「运行流程」
-            var defaultDocument = Docs.defaultSimpleInspectDocument()
+            // 与首次工作区初始化共用同一份默认文档，避免两条初始化路径分叉。
+            var defaultDocument = DefaultWorkspace.buildStateMachineDocument(
+                        FileConfig.dataRoot() + "/Images/Default")
             if (defaultDocument && applyMachineDocument(defaultDocument)) {
                 FileConfig.writeFile(machinePath(),
                                      JSON.stringify(defaultDocument, null, 2))
                 dirty = false
-                statusText = "已创建默认状态机：单轴取图检测"
+                statusText = "已创建默认状态机：运动状态机 + 图像窗口脚本"
                 return true
             }
             loadExample()
@@ -1124,7 +1471,8 @@ Item {
 
     function machineDocument() {
         return Docs.machineDocument(stateModel, transitionModel, machineName,
-                                    initialId, ioBindings, ioOutputs)
+                                    initialId, ioBindings, ioOutputs, controlActions,
+                                    cyclePolicy)
     }
 
     function synchronizeRunner() {
@@ -1188,6 +1536,118 @@ Item {
         versionPopup.open()
     }
 
+    function toolbarActionLabel(key) {
+        switch (String(key)) {
+        case "resetFault":
+            return Language.text("复位故障")
+        case "recover":
+            return Language.text("恢复上次状态")
+        case "dryRun":
+            return Language.text("空跑")
+        case "step":
+            return root.stateMachineRunner && root.stateMachineRunner.stepMode
+                    ? Language.text("下一步") : Language.text("单步")
+        case "runControl":
+            return Language.text("运行控制")
+        case "validate":
+            return Language.text("校验")
+        case "connection":
+            return root.connectMode ? Language.text("取消连线")
+                                    : Language.text("连接状态")
+        case "addState":
+            return Language.text("新增状态")
+        case "version":
+            return Language.text("版本")
+        }
+        return ""
+    }
+
+    function toolbarActionIcon(key) {
+        switch (String(key)) {
+        case "resetFault": return "refresh"
+        case "recover": return "history"
+        case "dryRun": return "run"
+        case "step": return "debug"
+        case "runControl": return "state"
+        case "validate": return "check"
+        case "connection": return "connections"
+        case "addState": return "plus"
+        case "version": return "history"
+        }
+        return ""
+    }
+
+    function toolbarActionVisible(key) {
+        if (String(key) === "resetFault")
+            return Boolean(root.stateMachineRunner && root.stateMachineRunner.faulted)
+        if (String(key) === "recover")
+            return root.recoverStateId !== ""
+                    && Boolean(root.stateMachineRunner)
+                    && !root.stateMachineRunner.running
+        return true
+    }
+
+    function toolbarActionSelected(key) {
+        if (String(key) === "dryRun")
+            return Boolean(root.stateMachineRunner && root.stateMachineRunner.dryRun)
+        if (String(key) === "step")
+            return Boolean(root.stateMachineRunner && root.stateMachineRunner.stepMode)
+        if (String(key) === "connection")
+            return root.connectMode
+        return false
+    }
+
+    function toolbarActionDanger(key) {
+        return String(key) === "resetFault"
+    }
+
+    function handleToolbarAction(key) {
+        switch (String(key)) {
+        case "resetFault":
+            if (root.stateMachineRunner && root.stateMachineRunner.acknowledgeFault())
+                root.statusText = "故障已确认，可从上次状态恢复"
+            else
+                root.statusText = "当前用户无权确认故障"
+            break
+        case "recover":
+            recoveryConfirmPopup.open()
+            break
+        case "dryRun":
+            if (!root.stateMachineRunner)
+                return
+            root.stateMachineRunner.dryRun = !root.stateMachineRunner.dryRun
+            root.statusText = root.stateMachineRunner.dryRun
+                    ? "空跑模式：轴运动与 IO 正常执行，跳过拍照和算法，运行到停止"
+                    : "已退出空跑模式"
+            break
+        case "step":
+            if (!root.stateMachineRunner)
+                return
+            if (!root.stateMachineRunner.stepMode) {
+                root.stateMachineRunner.stepMode = true
+                root.statusText = "单步模式：事件进入队列，点「下一步」处理一个"
+            } else {
+                root.stateMachineRunner.step()
+            }
+            break
+        case "runControl":
+            root.openControlActions()
+            break
+        case "validate":
+            root.runValidation()
+            break
+        case "connection":
+            root.beginConnection()
+            break
+        case "addState":
+            root.addState()
+            break
+        case "version":
+            root.openVersionPopup()
+            break
+        }
+    }
+
     function restoreVersion(fileName) {
         var text = FileConfig.readFile(versionsDir() + "/" + fileName)
         if (text === "") {
@@ -1199,12 +1659,19 @@ Item {
             statusText = "版本 JSON 损坏：" + fileName
             return false
         }
+        var previousDocument = machineDocument()
+        var previousDirty = dirty
         backupCurrentMachine()
         if (!applyMachineDocument(document)) {
             statusText = "版本应用失败：" + fileName
             return false
         }
-        FileConfig.writeFile(machinePath(), text)
+        if (!FileConfig.writeFile(machinePath(), text)) {
+            applyMachineDocument(previousDocument)
+            dirty = previousDirty
+            statusText = "版本恢复写入失败：" + fileName
+            return false
+        }
         dirty = false
         versionPopup.close()
         statusText = "已恢复版本：" + fileName.replace(/\.json$/i, "")
@@ -1238,7 +1705,11 @@ Item {
         if (FileConfig.writeFile(machinePath(), nextText)) {
             dirty = false
             statusText = "已保存 " + machinePath()
-            synchronizeRunner()
+            // 运行中保存只写盘，不重载运行时（loadDocument 会 stop+重置当前流程）
+            if (stateMachineRunner && stateMachineRunner.running)
+                statusText = "已保存（运行中，改动将在下次启动生效）"
+            else
+                synchronizeRunner()
             return true
         } else {
             statusText = "保存失败：" + machinePath()
@@ -1247,25 +1718,44 @@ Item {
     }
 
     function startMachine() {
+        if (executionController && executionController.emergencyStopActive) {
+            statusText = Language.text("急停已锁存，请先复位")
+            Logger.logWarning(statusText)
+            return
+        }
         // 暂停中按「运行流程」等价于恢复，而不是从头重新启动
         if (stateMachineRunner && stateMachineRunner.running && root.executionPaused) {
             resumeExecution()
             return
         }
-        if (stateMachineRunner && stateMachineRunner.running) {
+        if (stateMachineRunner && stateMachineRunner.running
+                && !stateMachineRunner.cycleEnabled) {
             statusText = "流程正在运行"
             return
         }
         if (dirty && !saveMachine())
             return
-        if (!stateMachineRunner || !synchronizeRunner()) {
+        if (!stateMachineRunner
+                || (!stateMachineRunner.loaded && !synchronizeRunner())) {
             statusText = stateMachineRunner
                     ? stateMachineRunner.lastError : "状态机运行时未连接"
             return
         }
+        if (stateMachineRunner.cycleEnabled
+                && stateMachineRunner.startReady !== true) {
+            statusText = stateMachineRunner.activeCycleId !== ""
+                    ? Language.text("当前工件尚未结算，不能启动下一件")
+                    : Language.text("流程尚未回到可启动状态")
+            Logger.logWarning(statusText)
+            return
+        }
         if (root.inspectionStore)
             root.inspectionStore.clear()
-        if (!stateMachineRunner.start()) {
+        const started = stateMachineRunner.cycleEnabled
+                && typeof stateMachineRunner.requestStart === "function"
+                      ? stateMachineRunner.requestStart()
+                      : stateMachineRunner.start()
+        if (!started) {
             statusText = "流程启动失败：" + stateMachineRunner.lastError
             Logger.append(statusText)
             return
@@ -1281,12 +1771,39 @@ Item {
     }
 
     function stopMachine() {
+        stopMachineInternal()
+    }
+
+    function stopMachineInternal() {
         resetAllOutputs()
         if (stateMachineRunner)
             stateMachineRunner.stop()
         if (executionController)
             executionController.stop()
         statusText = "流程已停止"
+    }
+
+    function stopMachineWithActions() {
+        if (controlCompletion) {
+            stopMachine()
+            return
+        }
+        // 安全优先：先立即停止执行器，再做停止动作（只建议灯/IO/日志）。
+        resetAllOutputs()
+        if (executionController)
+            executionController.stop()
+        var steps = []
+        if (controlActions.resumeExit)
+            steps.push({ purpose: "resumeExit", action: controlActions.resumeExit })
+        if (controlActions.stopEntry)
+            steps.push({ purpose: "stopEntry", action: controlActions.stopEntry })
+        runControlSequence(steps, function(ok, message) {
+            if (stateMachineRunner)
+                stateMachineRunner.stop()
+            statusText = "流程已停止"
+            if (!ok)
+                Logger.logError("停止控制动作失败：" + (message || "未知错误"))
+        })
     }
 
     function resetSimulation() {
@@ -1308,6 +1825,7 @@ Item {
 
     function recentFaultHistory() {
         return root.stateMachineRunner
+                && Array.isArray(root.stateMachineRunner.faultHistory)
                 ? root.stateMachineRunner.faultHistory.slice(0, 5) : []
     }
 
@@ -1334,8 +1852,15 @@ Item {
             statusText = "状态机运行时未连接"
             return
         }
-        if (dirty && !saveMachine())
-            return
+        if (dirty) {
+            // 运行中自动保存会重载并重置流程、把事件投到初始态，必须禁止
+            if (stateMachineRunner.running) {
+                statusText = "运行中不能保存改动后再发事件，请先停止流程"
+                return
+            }
+            if (!saveMachine())
+                return
+        }
         if (!stateMachineRunner.loaded && !synchronizeRunner()) {
             statusText = stateMachineRunner.lastError
             return
@@ -1369,9 +1894,59 @@ Item {
         anchors.fill: parent
         spacing: 0
 
-        Rectangle {
+        Item {
             Layout.fillWidth: true
-            Layout.preferredHeight: 50
+            Layout.preferredHeight: 76
+
+            FluentPageHeader {
+                anchors.fill: parent
+                anchors.leftMargin: 20
+                anchors.rightMargin: 20
+                anchors.topMargin: 10
+                anchors.bottomMargin: 8
+                title: Language.text("状态机")
+                section: Language.text("开发")
+                subtitle: Language.status(root.statusText)
+                iconName: "state"
+
+                EditorButton {
+                    label: Language.text("运行流程")
+                    iconName: "run"
+                    primary: true
+                    onClicked: root.startMachine()
+                }
+
+                EditorButton {
+                    label: root.executionPaused ? Language.text("运行") : Language.text("停止")
+                    iconName: root.executionPaused ? "run" : "pause"
+                    visible: root.executionPaused
+                             || (root.executionController
+                                 && (root.executionController.mode === 1
+                                     || root.executionController.mode === 4))
+                    onClicked: root.togglePause()
+                }
+
+                EditorButton {
+                    label: Language.text("终止")
+                    iconName: "stop"
+                    danger: true
+                    onClicked: root.stopMachine()
+                }
+
+                EditorButton {
+                    label: root.dirty ? Language.text("保存 *") : Language.text("保存")
+                    iconName: "save"
+                    onClicked: root.saveMachine()
+                }
+            }
+        }
+
+        Rectangle {
+            id: stateToolbar
+            objectName: "stateMachineToolbar"
+            readonly property bool compactToolbar: root.width < 1000
+            Layout.fillWidth: true
+            Layout.preferredHeight: compactToolbar ? 88 : 46
             color: Theme.surface
 
             Rectangle {
@@ -1382,142 +1957,71 @@ Item {
             }
 
             RowLayout {
+                id: wideToolbarRow
+                objectName: "stateMachineToolbarWideRow"
+                visible: !stateToolbar.compactToolbar
                 anchors.fill: parent
-                anchors.leftMargin: 14
-                anchors.rightMargin: 14
+                anchors.leftMargin: 12
+                anchors.rightMargin: 12
+                anchors.topMargin: 7
+                anchors.bottomMargin: 7
+                spacing: 6
+
+                FlowNameField {}
+                DirtyIndicator {}
+                Item { Layout.fillWidth: true }
+                ToolbarAction { actionKey: "resetFault" }
+                ToolbarAction { actionKey: "recover" }
+                ToolbarAction { actionKey: "dryRun" }
+                ToolbarAction { actionKey: "step" }
+                ToolbarDivider {}
+                ToolbarAction { actionKey: "runControl" }
+                ToolbarAction { actionKey: "validate" }
+                ToolbarDivider {}
+                ToolbarAction { actionKey: "connection" }
+                ToolbarAction { actionKey: "addState" }
+                ToolbarAction { actionKey: "version" }
+            }
+
+            ColumnLayout {
+                id: compactToolbarLayout
+                objectName: "stateMachineToolbarCompactLayout"
+                visible: stateToolbar.compactToolbar
+                anchors.fill: parent
+                anchors.leftMargin: 12
+                anchors.rightMargin: 12
+                anchors.topMargin: 8
+                anchors.bottomMargin: 8
                 spacing: 8
 
-                Label {
-                    text: Language.text("状态机")
-                    color: Theme.textPrimary
-                    font.pixelSize: 14
-                    font.weight: Font.DemiBold
-                }
-
-                FluentTextField {
-                    Layout.preferredWidth: 180
-                    Layout.preferredHeight: 30
-                    text: root.machineName
-                    placeholderText: Language.text("流程名称")
-                    onTextEdited: {
-                        root.machineName = text
-                        root.dirty = true
-                    }
-                }
-
-                Label {
+                RowLayout {
+                    objectName: "stateMachineToolbarCompactRow1"
                     Layout.fillWidth: true
-                    text: Language.status(root.statusText)
-                    color: root.dirty ? Theme.warning : Theme.textMuted
-                    font.pixelSize: 11
-                    elide: Text.ElideRight
+                    Layout.preferredHeight: 32
+                    spacing: 6
+
+                    FlowNameField {}
+                    DirtyIndicator {}
+                    Item { Layout.fillWidth: true }
+                    ToolbarAction { actionKey: "dryRun" }
+                    ToolbarAction { actionKey: "step" }
+                    ToolbarDivider {}
+                    ToolbarAction { actionKey: "runControl" }
+                    ToolbarAction { actionKey: "validate" }
                 }
 
-                EditorButton {
-                    label: Language.text("运行流程")
-                    primary: true
-                    onClicked: root.startMachine()
-                }
+                RowLayout {
+                    objectName: "stateMachineToolbarCompactRow2"
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 32
+                    spacing: 6
 
-                EditorButton {
-                    label: Language.text("复位故障")
-                    visible: root.stateMachineRunner && root.stateMachineRunner.faulted
-                    danger: true
-                    onClicked: {
-                        if (root.stateMachineRunner.acknowledgeFault())
-                            root.statusText = "故障已确认，可从上次状态恢复"
-                        else
-                            root.statusText = "当前用户无权确认故障"
-                    }
-                }
-
-                EditorButton {
-                    label: Language.text("恢复上次状态")
-                    visible: root.recoverStateId !== ""
-                             && root.stateMachineRunner
-                             && !root.stateMachineRunner.running
-                    onClicked: recoveryConfirmPopup.open()
-                }
-
-                EditorButton {
-                    label: Language.text("空跑")
-                    selected: root.stateMachineRunner && root.stateMachineRunner.dryRun
-                    onClicked: {
-                        if (!root.stateMachineRunner)
-                            return
-                        root.stateMachineRunner.dryRun = !root.stateMachineRunner.dryRun
-                        root.statusText = root.stateMachineRunner.dryRun
-                                ? "空跑模式：只走状态和迁移，不执行脚本动作"
-                                : "已退出空跑模式"
-                    }
-                }
-
-                EditorButton {
-                    label: root.stateMachineRunner && root.stateMachineRunner.stepMode
-                           ? Language.text("下一步") : Language.text("单步")
-                    selected: root.stateMachineRunner && root.stateMachineRunner.stepMode
-                    onClicked: {
-                        if (!root.stateMachineRunner)
-                            return
-                        if (!root.stateMachineRunner.stepMode) {
-                            root.stateMachineRunner.stepMode = true
-                            root.statusText = "单步模式：事件进入队列，点「下一步」处理一个"
-                        } else {
-                            root.stateMachineRunner.step()
-                        }
-                    }
-                }
-
-                EditorButton {
-                    label: root.executionPaused ? Language.text("运行") : Language.text("停止")
-                    visible: root.executionPaused
-                             || (root.executionController
-                                 && (root.executionController.mode === 1
-                                     || root.executionController.mode === 4))
-                    onClicked: root.togglePause()
-                }
-
-                EditorButton {
-                    label: Language.text("终止")
-                    danger: true
-                    onClicked: root.stopMachine()
-                }
-
-                EditorButton {
-                    label: Language.text("IO 语义")
-                    onClicked: root.openIoMapping()
-                }
-
-                EditorButton {
-                    label: Language.text("IO 输出")
-                    onClicked: root.openIoOutputs()
-                }
-
-                EditorButton {
-                    label: root.connectMode ? Language.text("取消连线") : Language.text("连接状态")
-                    selected: root.connectMode
-                    onClicked: root.beginConnection()
-                }
-
-                EditorButton {
-                    label: Language.text("校验")
-                    onClicked: root.runValidation()
-                }
-
-                EditorButton {
-                    label: Language.text("+ 状态")
-                    onClicked: root.addState()
-                }
-
-                EditorButton {
-                    label: Language.text("版本")
-                    onClicked: root.openVersionPopup()
-                }
-
-                EditorButton {
-                    label: root.dirty ? Language.text("保存 *") : Language.text("保存")
-                    primary: true
-                    onClicked: root.saveMachine()
+                    ToolbarAction { actionKey: "resetFault" }
+                    ToolbarAction { actionKey: "recover" }
+                    Item { Layout.fillWidth: true }
+                    ToolbarAction { actionKey: "connection" }
+                    ToolbarAction { actionKey: "addState" }
+                    ToolbarAction { actionKey: "version" }
                 }
             }
         }
@@ -1525,17 +2029,37 @@ Item {
         RowLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            spacing: 0
+            Layout.leftMargin: 12
+            Layout.rightMargin: 12
+            Layout.topMargin: 12
+            Layout.bottomMargin: 12
+            spacing: 10
 
-            StateGraphCanvas {
+            Rectangle {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                page: root
+                color: Theme.canvas
+                radius: Theme.cardRadius
+                border.width: 1
+                border.color: Theme.border
+                clip: true
+
+                StateGraphCanvas {
+                    anchors.fill: parent
+                    page: root
+                }
             }
 
             StateInspectorPanel {
-                Layout.preferredWidth: 380
+                // 窄窗口收窄属性栏，把更多宽度让给状态图画布；宽窗口保持 300。
+                Layout.preferredWidth: root.width < 1040 ? 272 : 300
+                Layout.maximumWidth: 300
+                Layout.minimumWidth: 268
                 Layout.fillHeight: true
+                radius: Theme.cardRadius
+                border.width: 1
+                border.color: Theme.border
+                clip: true
                 page: root
             }
         }
@@ -1544,37 +2068,54 @@ Item {
     Popup {
         id: validationPopup
 
-        enter: Transition {
-            NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Theme.durationFast
-                              easing.type: Easing.OutCubic }
+        // 统一浮层过渡：淡入 + 上浮 + 轻微放大
+        FluentPopupTransition {
+            id: popupTransition
+            target: validationPopup
+            riseDistance: 12
         }
-        exit: Transition {
-            NumberAnimation { property: "opacity"; from: 1; to: 0; duration: Theme.durationFast
-                              easing.type: Easing.InCubic }
-        }
+        enter: popupTransition.enterTransition
+        exit: popupTransition.exitTransition
         anchors.centerIn: Overlay.overlay
         width: 520
         modal: true
         closePolicy: Popup.CloseOnEscape
-        padding: 16
+        padding: 18
 
         // 未指定 background 时 Basic 样式会画白底，浅色文字完全不可读
         background: Rectangle {
             color: Theme.surfaceRaised
-            radius: Theme.radius
+            radius: Theme.dialogRadius
             border.width: 1
             border.color: Theme.borderStrong
+            // Fluent elevation：模态弹窗用 overlay 级投影，与背景分层
+            FluentElevation {
+                level: "overlay"
+                target: validationPopup
+            }
         }
 
         contentItem: ColumnLayout {
-            spacing: 8
+            spacing: 12
 
-            Label {
-                text: Language.text("状态机校验")
-                color: Theme.textPrimary
-                font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSubtitle
-                font.weight: Font.DemiBold
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+
+                FluentIconBadge {
+                    iconName: root.validationIssues.length === 0 ? "check" : "warning"
+                    tone: root.validationIssues.length === 0 ? "success" : "warning"
+                    size: 36
+                    Layout.alignment: Qt.AlignVCenter
+                }
+                Label {
+                    Layout.fillWidth: true
+                    text: Language.text("状态机校验")
+                    color: Theme.textPrimary
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontTitle
+                    font.weight: Font.DemiBold
+                }
             }
 
             Label {
@@ -1612,22 +2153,21 @@ Item {
 
     ArrayScanDialog {
         id: arrayScanDialog
+        objectName: "arrayScanDialog"
+        cameraNames: root.arrayCameraNames
         onConfigAccepted: function(config) {
             root.applyArrayConfig(config)
         }
     }
 
-    IoMappingDialog {
-        id: ioMappingDialog
-        onConfigAccepted: function(bindings) {
-            root.applyIoBindings(bindings)
-        }
-    }
-
-    IoOutputMappingDialog {
-        id: ioOutputDialog
-        onOutputAccepted: function(outputs) {
-            root.applyIoOutputs(outputs)
+    ControlActionsDialog {
+        id: controlActionsDialog
+        objectName: "controlActionsDialog"
+        onAcceptedActions: function(actions) {
+            root.controlActions = actions
+            root.dirty = true
+            root.statusText = "运行控制动作已更新"
+            root.revision += 1
         }
     }
 
@@ -1635,36 +2175,49 @@ Item {
         id: recoveryConfirmPopup
 
         enter: Transition {
-            NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Theme.durationFast
-                              easing.type: Easing.OutCubic }
-        }
-        exit: Transition {
-            NumberAnimation { property: "opacity"; from: 1; to: 0; duration: Theme.durationFast
-                              easing.type: Easing.InCubic }
+            NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Theme.motionFast
+                              easing.type: Theme.easingEnter }
         }
         modal: true
-        padding: 16
+        padding: 18
         width: 520
-        height: 340
+        height: 360
         anchors.centerIn: Overlay.overlay
         closePolicy: Popup.CloseOnEscape
 
-        background: Rectangle {
-            color: Theme.surfaceRaised
-            radius: Theme.radiusLarge
-            border.color: Theme.border
-            border.width: 1
+    background: Rectangle {
+        color: Theme.surfaceRaised
+        radius: Theme.dialogRadius
+        border.color: Theme.borderStrong
+        border.width: 1
+    }
+        // Fluent elevation：模态弹窗用 overlay 级投影，与背景分层
+        FluentElevation {
+            level: "overlay"
+            target: recoveryConfirmPopup
         }
 
         ColumnLayout {
             anchors.fill: parent
-            spacing: 10
+            spacing: 12
 
-            Label {
-                text: Language.text("确认恢复上次运行")
-                color: Theme.textPrimary
-                font.pixelSize: 15
-                font.weight: Font.DemiBold
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+
+                FluentIconBadge {
+                    iconName: "refresh"
+                    tone: "warning"
+                    size: 36
+                    Layout.alignment: Qt.AlignVCenter
+                }
+                Label {
+                    Layout.fillWidth: true
+                    text: Language.text("确认恢复上次运行")
+                    color: Theme.textPrimary
+                    font.pixelSize: Theme.fontTitle
+                    font.weight: Font.DemiBold
+                }
             }
 
             Label {
@@ -1678,7 +2231,9 @@ Item {
                            + (root.recoverScanIndex + 1)
                          : "")
                 color: Theme.textSecondary
-                font.pixelSize: 11
+                font.pixelSize: Theme.fontBody
+                lineHeight: Theme.lineHeightBody
+                lineHeightMode: Text.FixedHeight
                 wrapMode: Text.WordWrap
             }
 
@@ -1688,7 +2243,9 @@ Item {
                       + "\n"
                       + Language.text("请确认：设备处于安全位置、无运动、无报警，相关动作可重复执行。")
                 color: Theme.warning
-                font.pixelSize: 11
+                font.pixelSize: Theme.fontBody
+                lineHeight: Theme.lineHeightBody
+                lineHeightMode: Text.FixedHeight
                 wrapMode: Text.WordWrap
             }
 
@@ -1721,29 +2278,47 @@ Item {
 
     Popup {
         id: resumeAlertsDialog
+        objectName: "resumeAlertsDialog"
         modal: true
-        padding: 16
+        padding: 18
         width: 560
-        height: 360
+        height: 380
         anchors.centerIn: Overlay.overlay
         closePolicy: Popup.CloseOnEscape
 
-        background: Rectangle {
-            color: Theme.surfaceRaised
-            radius: Theme.radiusLarge
-            border.color: Theme.border
-            border.width: 1
+    background: Rectangle {
+        color: Theme.surfaceRaised
+        radius: Theme.dialogRadius
+        border.color: Theme.borderStrong
+        border.width: 1
+    }
+        // Fluent elevation：模态弹窗用 overlay 级投影，与背景分层
+        FluentElevation {
+            level: "overlay"
+            target: resumeAlertsDialog
         }
 
         ColumnLayout {
             anchors.fill: parent
-            spacing: 10
+            spacing: 12
 
-            Label {
-                text: Language.text("恢复前确认告警")
-                color: Theme.textPrimary
-                font.pixelSize: 15
-                font.weight: Font.DemiBold
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+
+                FluentIconBadge {
+                    iconName: "warning"
+                    tone: "warning"
+                    size: 36
+                    Layout.alignment: Qt.AlignVCenter
+                }
+                Label {
+                    Layout.fillWidth: true
+                    text: Language.text("恢复前确认告警")
+                    color: Theme.textPrimary
+                    font.pixelSize: Theme.fontTitle
+                    font.weight: Font.DemiBold
+                }
             }
             Label {
                 Layout.fillWidth: true
@@ -1751,34 +2326,82 @@ Item {
                       + " " + Language.text("错误") + " " + Logger.errorCount
                       + "  ·  " + Language.text("警告") + " " + Logger.warningCount
                 color: Theme.warning
-                font.pixelSize: 11
+                font.pixelSize: Theme.fontBody
+                lineHeight: Theme.lineHeightBody
+                lineHeightMode: Text.FixedHeight
                 wrapMode: Text.WordWrap
             }
-            Label {
+            // 最近一次错误可能带多行脚本堆栈：整体封顶在 3 行左右，超出后
+            // 在框内滚动，不再把下方可滚动的告警列表和按钮挤出弹窗。
+            Rectangle {
+                objectName: "resumeAlertsLastErrorBox"
                 Layout.fillWidth: true
                 visible: Logger.lastErrorMessage !== ""
-                text: Logger.lastErrorMessage
-                color: Theme.danger
-                font.pixelSize: 10
-                wrapMode: Text.WordWrap
-            }
-
-            Rectangle {
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                color: Theme.canvas
+                Layout.preferredHeight: Math.min(
+                    Math.max(resumeLastErrorScroll.contentHeight + 2, 30), 62)
+                clip: true
                 radius: Theme.controlRadius
+                color: Theme.dangerSoft
                 border.color: Theme.border
                 border.width: 1
 
                 ScrollView {
+                    id: resumeLastErrorScroll
+                    objectName: "resumeAlertsLastErrorScroll"
                     anchors.fill: parent
-                    anchors.margins: 8
+                    anchors.margins: 1
                     clip: true
+                    contentWidth: availableWidth
+                    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                    ScrollBar.vertical: FluentScrollBar {
+                        objectName: "resumeAlertsLastErrorScrollBar"
+                    }
+
+                    ColumnLayout {
+                        width: resumeLastErrorScroll.availableWidth
+                        spacing: 0
+
+                        Text {
+                            objectName: "resumeAlertsLastErrorText"
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 10
+                            Layout.rightMargin: 10
+                            Layout.topMargin: 6
+                            Layout.bottomMargin: 6
+                            text: Logger.lastErrorMessage
+                            color: Theme.danger
+                            font.family: Theme.fontFamilyMono
+                            font.pixelSize: Theme.fontCaption
+                            lineHeight: 16
+                            lineHeightMode: Text.FixedHeight
+                            wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                            textFormat: Text.PlainText
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                objectName: "resumeAlertsListBox"
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                color: Theme.canvas
+                radius: Theme.cardRadius
+                border.color: Theme.border
+                border.width: 1
+
+                ScrollView {
+                    objectName: "resumeAlertsListScroll"
+                    anchors.fill: parent
+                    anchors.margins: 10
+                    clip: true
+                    contentWidth: availableWidth
+                    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                    ScrollBar.vertical: FluentScrollBar { }
 
                     ColumnLayout {
                         width: parent.width
-                        spacing: 3
+                        spacing: 5
                         Repeater {
                             model: Logger.recentAlerts
                             Label {
@@ -1787,8 +2410,8 @@ Item {
                                 text: modelData
                                 color: Theme.textSecondary
                                 font.family: Theme.fontFamilyMono
-                                font.pixelSize: 9
-                                wrapMode: Text.WordWrap
+                                font.pixelSize: Theme.fontCaption
+                                wrapMode: Text.WrapAtWordBoundaryOrAnywhere
                             }
                         }
                     }
@@ -1805,13 +2428,7 @@ Item {
                 FluentButton {
                     label: Language.text("确认并继续")
                     kind: "danger"
-                    onClicked: {
-                        Logger.clearAlerts()
-                        root.executionController.clearResumeGuard()
-                        root.executionController.requestResume()
-                        root.statusText = "告警已确认，流程已恢复执行"
-                        resumeAlertsDialog.close()
-                    }
+                    onClicked: root.confirmResumeAlerts()
                 }
             }
         }
@@ -1820,84 +2437,129 @@ Item {
     Popup {
         id: versionPopup
 
-        enter: Transition {
-            NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Theme.durationFast
-                              easing.type: Easing.OutCubic }
-        }
-        exit: Transition {
-            NumberAnimation { property: "opacity"; from: 1; to: 0; duration: Theme.durationFast
-                              easing.type: Easing.InCubic }
-        }
         modal: true
-        padding: 16
+        padding: 18
         width: 520
-        height: 420
+        height: 440
         anchors.centerIn: Overlay.overlay
         closePolicy: Popup.CloseOnEscape
 
-        background: Rectangle {
-            color: Theme.surfaceRaised
-            radius: Theme.radiusLarge
-            border.color: Theme.border
-            border.width: 1
+        // 统一浮层过渡：淡入 + 上浮 + 轻微放大
+        FluentPopupTransition {
+            id: versionPopupTransition
+            target: versionPopup
+            riseDistance: 12
+        }
+        enter: versionPopupTransition.enterTransition
+        exit: versionPopupTransition.exitTransition
+
+    background: Rectangle {
+        color: Theme.surfaceRaised
+        radius: Theme.dialogRadius
+        border.color: Theme.borderStrong
+        border.width: 1
+    }
+        // Fluent elevation：模态弹窗用 overlay 级投影，与背景分层
+        FluentElevation {
+            level: "overlay"
+            target: versionPopup
         }
 
         ColumnLayout {
             anchors.fill: parent
-            spacing: 10
+            spacing: 12
 
-            Label {
-                text: Language.text("流程版本")
-                color: Theme.textPrimary
-                font.pixelSize: 15
-                font.weight: Font.DemiBold
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+
+                FluentIconBadge {
+                    iconName: "state"
+                    size: 36
+                    Layout.alignment: Qt.AlignVCenter
+                }
+                Label {
+                    Layout.fillWidth: true
+                    text: Language.text("流程版本")
+                    color: Theme.textPrimary
+                    font.pixelSize: Theme.fontTitle
+                    font.weight: Font.DemiBold
+                }
             }
             Label {
                 Layout.fillWidth: true
                 text: Language.text("保存时会自动备份当前版本，最多保留 20 份")
                 color: Theme.textMuted
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontCaption
+                wrapMode: Text.WordWrap
             }
 
-            ScrollView {
+            Rectangle {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                color: Theme.surface
+                radius: Theme.cardRadius
+                border.width: 1
+                border.color: Theme.border
                 clip: true
 
-                ColumnLayout {
-                    width: parent.width
-                    spacing: 4
+                ScrollView {
+                    anchors.fill: parent
+                    anchors.margins: 8
+                    clip: true
+                    contentWidth: availableWidth
+                    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                    ScrollBar.vertical: FluentScrollBar { }
 
-                    Repeater {
-                        model: root.versionEntries
-                        RowLayout {
-                            id: versionRow
-                            required property var modelData
-                            Layout.fillWidth: true
-                            spacing: 8
+                    ColumnLayout {
+                        width: parent.width
+                        spacing: 6
 
-                            Label {
+                        Repeater {
+                            model: root.versionEntries
+                            Rectangle {
+                                id: versionRow
+                                required property var modelData
                                 Layout.fillWidth: true
-                                text: versionRow.modelData.label
-                                color: Theme.textSecondary
-                                font.family: Theme.fontFamilyMono
-                                font.pixelSize: 11
-                                elide: Text.ElideRight
-                            }
-                            FluentButton {
-                                compact: true
-                                label: Language.text("恢复")
-                                onClicked: root.restoreVersion(versionRow.modelData.fileName)
+                                Layout.preferredHeight: 42
+                                radius: Theme.controlRadius
+                                color: Theme.panel
+                                border.width: 1
+                                border.color: Theme.border
+
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 10
+                                    anchors.rightMargin: 6
+                                    spacing: 8
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: versionRow.modelData.label
+                                        color: Theme.textSecondary
+                                        font.family: Theme.fontFamilyMono
+                                        font.pixelSize: Theme.fontCaption
+                                        elide: Text.ElideRight
+                                    }
+                                    FluentButton {
+                                        compact: true
+                                        label: Language.text("恢复")
+                                        onClicked: root.restoreVersion(
+                                                       versionRow.modelData.fileName)
+                                    }
+                                }
                             }
                         }
-                    }
 
-                    Label {
-                        Layout.fillWidth: true
-                        visible: root.versionEntries.length === 0
-                        text: Language.text("暂无历史版本")
-                        color: Theme.textMuted
-                        font.pixelSize: 11
+                        Label {
+                            Layout.fillWidth: true
+                            Layout.topMargin: 10
+                            visible: root.versionEntries.length === 0
+                            horizontalAlignment: Text.AlignHCenter
+                            text: Language.text("暂无历史版本")
+                            color: Theme.textMuted
+                            font.pixelSize: Theme.fontCaption
+                        }
                     }
                 }
             }
@@ -1928,11 +2590,33 @@ Item {
     Connections {
         target: root.stateMachineRunner
 
+        function onRunningChanged() {
+            if (root.stateMachineRunner.running)
+                return
+            // 正常停止后不再保留恢复点；故障停机时 setRunning(false) 会先于
+            // setFaulted(true) 发出信号，延迟到本轮调用结束再判断，避免误删故障快照。
+            Qt.callLater(function() {
+                if (!root.stateMachineRunner
+                        || root.stateMachineRunner.running
+                        || root.stateMachineRunner.faulted)
+                    return
+                root.clearRuntimeSnapshot()
+            })
+        }
+
         function onCurrentStateChanged() {
             var nextState = root.stateMachineRunner.currentState
             root.refreshOutputsForActiveStates()
             root.activeStateId = nextState
             root.activeStateIds = root.stateMachineRunner.activeStates || [nextState]
+            root.saveRuntimeSnapshot()
+            root.revision += 1
+        }
+
+        // 非主并行分支迁移只发 activeStatesChanged，需同样刷新活动态/IO 输出/快照
+        function onActiveStatesChanged() {
+            root.activeStateIds = root.stateMachineRunner.activeStates || []
+            root.refreshOutputsForActiveStates()
             root.saveRuntimeSnapshot()
             root.revision += 1
         }
@@ -1948,6 +2632,15 @@ Item {
             root.recordEvent(event, accepted, message)
             if (!accepted)
                 root.statusText = message !== "" ? message : "事件未触发转换：" + event
+        }
+
+        function onControlActionFinished(purpose, ok, message) {
+            root.revision += 1
+            if (!ok) {
+                root.finishControlSequence(false, message)
+                return
+            }
+            root.runNextControlAction()
         }
 
         function onScanPhaseChanged() {
@@ -1976,6 +2669,31 @@ Item {
             root.resetAllOutputs()
             root.statusText = message
             Logger.logError(message)
+        }
+    }
+
+    Connections {
+        target: root.ioRouter
+
+        function onPauseRequested(reason) {
+            root.requestPauseWithActions(reason)
+        }
+
+        function onResumeRequested() {
+            root.resumeExecution()
+        }
+
+        function onStopRequested() {
+            root.stopMachineWithActions()
+        }
+    }
+
+    Connections {
+        target: root.cameraManager
+        ignoreUnknownSignals: true
+
+        function onCamerasChanged() {
+            root.cameraRevision += 1
         }
     }
 }

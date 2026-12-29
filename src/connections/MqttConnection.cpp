@@ -62,6 +62,7 @@ MqttConnection::MqttConnection(QObject *parent)
     QObject::connect(m_socket, &QTcpSocket::disconnected, this, [this]() {
         setConnected(false);
         m_pingTimer->stop();
+        m_qos2Pending.clear();
         setStatusText(QStringLiteral("连接已断开"));
         scheduleReconnect();
     });
@@ -91,6 +92,7 @@ void MqttConnection::setHost(const QString &host)
 }
 void MqttConnection::setPort(int port)
 {
+    port = qBound(1, port, 65535);
     if (m_port == port)
         return;
     m_port = port;
@@ -119,6 +121,7 @@ void MqttConnection::setPassword(const QString &password)
 }
 void MqttConnection::setKeepAliveSeconds(int seconds)
 {
+    seconds = qBound(0, seconds, 65535);
     if (m_keepAliveSeconds == seconds)
         return;
     m_keepAliveSeconds = seconds;
@@ -141,8 +144,15 @@ void MqttConnection::connect()
 {
     m_manualDisconnect = false;
     m_buffer.clear();
+    m_qos2Pending.clear();
     if (m_socket->state() == QAbstractSocket::ConnectedState)
         return;
+    // MQTT 3.1.1：User Name Flag 为 0 时 Password Flag 必须为 0
+    if (!m_password.isEmpty() && m_username.isEmpty()) {
+        setStatusText(QStringLiteral("MQTT 配置错误：设置密码时必须同时设置用户名"));
+        emit operationFailed(m_statusText);
+        return;
+    }
     setStatusText(QStringLiteral("连接中…"));
     m_socket->abort();
     m_socket->connectToHost(m_host, quint16(m_port));
@@ -153,6 +163,7 @@ void MqttConnection::disconnect()
     m_manualDisconnect = true;
     m_pingTimer->stop();
     m_reconnectTimer->stop();
+    m_qos2Pending.clear();
     if (m_socket->state() == QAbstractSocket::ConnectedState) {
         sendPacket({}, 0xE0);   // DISCONNECT
         m_socket->flush();
@@ -168,8 +179,7 @@ bool MqttConnection::publish(const QString &topic, const QString &payload)
         return false;
     QByteArray body = encodeString(topic);
     body.append(payload.toUtf8());
-    sendPacket(body, 0x30);   // PUBLISH, QoS 0
-    return true;
+    return sendPacket(body, 0x30);   // PUBLISH, QoS 0
 }
 
 bool MqttConnection::subscribe(const QString &topic)
@@ -182,23 +192,31 @@ bool MqttConnection::subscribe(const QString &topic)
     body.append(char(packetId & 0xFF));
     body.append(encodeString(topic));
     body.append(char(0));   // requested QoS 0
-    sendPacket(body, 0x82);
-    return true;
+    return sendPacket(body, 0x82);
 }
 
-void MqttConnection::sendPacket(const QByteArray &body, quint8 fixedHeader)
+bool MqttConnection::sendPacket(const QByteArray &body, quint8 fixedHeader)
 {
     QByteArray packet;
     packet.append(char(fixedHeader));
     packet.append(encodeRemaining(body.size()));
     packet.append(body);
-    m_socket->write(packet);
+    const qint64 written = m_socket->write(packet);
     m_socket->flush();
+    return written == packet.size();
 }
 
 void MqttConnection::processIncoming()
 {
+    constexpr int kMaxPacket = 16 * 1024 * 1024;
     m_buffer.append(m_socket->readAll());
+    if (m_buffer.size() > kMaxPacket) {
+        setStatusText(QStringLiteral("MQTT 接收缓冲超限，断开连接"));
+        emit operationFailed(m_statusText);
+        m_buffer.clear();
+        m_socket->abort();
+        return;
+    }
     while (m_buffer.size() >= 2) {
         quint8 fixedHeader = quint8(m_buffer.at(0));
         int multiplier = 1;
@@ -215,18 +233,34 @@ void MqttConnection::processIncoming()
                 break;
             }
         }
-        if (!complete)
+        if (!complete) {
+            // 4 个长度字节仍带续位：非法 remaining length，断开避免解析器永久卡死
+            if (index > 4) {
+                setStatusText(QStringLiteral("MQTT 非法帧长度，断开连接"));
+                emit operationFailed(m_statusText);
+                m_buffer.clear();
+                m_socket->abort();
+            }
             return;
+        }
+        if (remaining > kMaxPacket) {
+            setStatusText(QStringLiteral("MQTT 报文超限，断开连接"));
+            emit operationFailed(m_statusText);
+            m_buffer.clear();
+            m_socket->abort();
+            return;
+        }
         if (m_buffer.size() < index + remaining)
             return;
         const QByteArray payload = m_buffer.mid(index, remaining);
         m_buffer.remove(0, index + remaining);
-        handlePacket(quint8(fixedHeader >> 4), payload);
+        handlePacket(fixedHeader, payload);
     }
 }
 
-void MqttConnection::handlePacket(quint8 type, const QByteArray &payload)
+void MqttConnection::handlePacket(quint8 fixedHeader, const QByteArray &payload)
 {
+    const quint8 type = fixedHeader >> 4;
     if (type == 2) {   // CONNACK
         if (payload.size() >= 2 && quint8(payload.at(1)) == 0) {
             setConnected(true);
@@ -239,23 +273,69 @@ void MqttConnection::handlePacket(quint8 type, const QByteArray &payload)
         }
         return;
     }
-    if (type == 9)    // SUBACK
+    if (type == 9) {  // SUBACK：packetId(2) + 每主题返回码，0x80 表示订阅被拒
+        for (int i = 2; i < payload.size(); ++i) {
+            if (quint8(payload.at(i)) == 0x80) {
+                setStatusText(QStringLiteral("MQTT 订阅被拒绝"));
+                emit operationFailed(m_statusText);
+                break;
+            }
+        }
         return;
+    }
     if (type == 13)   // PINGRESP
         return;
+    if (type == 6) {  // PUBREL：QoS 2 释放，回复 PUBCOMP
+        if (payload.size() < 2)
+            return;
+        const quint16 packetId = (quint8(payload.at(0)) << 8) | quint8(payload.at(1));
+        m_qos2Pending.remove(packetId);
+        QByteArray ack;
+        ack.append(char((packetId >> 8) & 0xFF));
+        ack.append(char(packetId & 0xFF));
+        sendPacket(ack, 0x70);
+        return;
+    }
     if (type != 3)    // PUBLISH
         return;
+
+    const quint8 qos = (fixedHeader >> 1) & 0x03;
+    if (qos == 3) {
+        setStatusText(QStringLiteral("MQTT 非法 QoS，断开连接"));
+        emit operationFailed(m_statusText);
+        m_socket->abort();
+        return;
+    }
 
     int offset = 0;
     if (payload.size() < 2)
         return;
     const int topicLength = (quint8(payload.at(0)) << 8) | quint8(payload.at(1));
     offset = 2;
-    if (payload.size() < offset + topicLength)
+    if (topicLength <= 0 || payload.size() < offset + topicLength)
         return;
     const QString topic = QString::fromUtf8(payload.mid(offset, topicLength));
     offset += topicLength;
-    // QoS 0：无 packet id；QoS 1/2 的 packet id 也一并跳过（我们只订阅 QoS 0）
+    if (qos > 0) {
+        if (payload.size() < offset + 2)
+            return;
+        const quint16 packetId = (quint8(payload.at(offset)) << 8)
+                | quint8(payload.at(offset + 1));
+        offset += 2;
+        QByteArray ack;
+        ack.append(char((packetId >> 8) & 0xFF));
+        ack.append(char(packetId & 0xFF));
+        if (qos == 1) {
+            sendPacket(ack, 0x40);   // PUBACK
+        } else {
+            if (m_qos2Pending.contains(packetId)) {
+                sendPacket(ack, 0x50);   // 重复 PUBLISH 只重发 PUBREC
+                return;
+            }
+            m_qos2Pending.insert(packetId);
+            sendPacket(ack, 0x50);   // PUBREC
+        }
+    }
     emit messageReceived(topic, QString::fromUtf8(payload.mid(offset)));
 }
 
@@ -284,9 +364,4 @@ void MqttConnection::scheduleReconnect()
 QByteArray MqttConnection::encodeString(const QString &value)
 {
     return encodeUtf8(value);
-}
-
-QByteArray MqttConnection::encodeRemainingLength(int length)
-{
-    return encodeRemaining(length);
 }

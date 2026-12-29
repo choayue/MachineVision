@@ -37,10 +37,33 @@ void InspectionResultStore::addItem(const QString &name, const QVariant &value,
         {QStringLiteral("name"), name},
         {QStringLiteral("value"), value},
         {QStringLiteral("unit"), unit},
-        {QStringLiteral("ok"), ok}
+        {QStringLiteral("ok"), ok},
+        {QStringLiteral("pointId"), m_currentPointId},
+        {QStringLiteral("pointIndex"), m_currentPointIndex}
     });
     // 单次物料检测项通常不会很多，限制上限避免异常脚本无限追加
     while (m_items.size() > 200)
         m_items.removeFirst();
     emit itemsChanged();
+}
+
+void InspectionResultStore::setPointContext(const QString &pointId, int pointIndex)
+{
+    if (m_currentPointId == pointId && m_currentPointIndex == pointIndex)
+        return;
+    m_currentPointId = pointId;
+    m_currentPointIndex = pointIndex;
+    emit pointContextChanged();
+}
+
+QVariantList InspectionResultStore::itemsForPoint(const QString &pointId, int pointIndex) const
+{
+    QVariantList result;
+    for (const QVariant &value : m_items) {
+        const QVariantMap item = value.toMap();
+        if (item.value(QStringLiteral("pointId")).toString() == pointId
+                && item.value(QStringLiteral("pointIndex")).toInt() == pointIndex)
+            result.append(item);
+    }
+    return result;
 }

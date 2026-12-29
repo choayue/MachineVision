@@ -1,14 +1,38 @@
 #include "ExecutionController.h"
 
+#include "StationReadiness.h"
 #include "auth/AuthManager.h"
 
 #include <QDeadlineTimer>
 #include <QEventLoop>
 #include <QTimer>
 
+namespace {
+const QString kEmergencyStopReason = QStringLiteral("急停锁存中，请先确认安全并复位");
+}
+
 ExecutionController::ExecutionController(QObject *parent)
     : QObject(parent)
 {
+}
+
+QObject *ExecutionController::stationReadinessObject() const
+{
+    return m_stationReadiness.data();
+}
+
+StationReadiness *ExecutionController::stationReadiness() const
+{
+    return qobject_cast<StationReadiness *>(m_stationReadiness.data());
+}
+
+void ExecutionController::setStationReadiness(QObject *readiness)
+{
+    auto *typed = qobject_cast<StationReadiness *>(readiness);
+    if (m_stationReadiness == typed)
+        return;
+    m_stationReadiness = typed;
+    emit stationReadinessChanged();
 }
 
 QString ExecutionController::modeText() const
@@ -30,8 +54,33 @@ QString ExecutionController::modeText() const
 
 bool ExecutionController::canExecute() const
 {
-    return m_currentAction.isEmpty()
+    return !m_emergencyStopActive
+            && m_currentAction.isEmpty()
             && (m_mode == Running || m_mode == Resuming);
+}
+
+bool ExecutionController::startAllowed() const
+{
+    if (m_emergencyStopActive)
+        return false;
+    StationReadiness *readiness = stationReadiness();
+    if (readiness && !readiness->canPerform(QStringLiteral("start")))
+        return false;
+    return !m_holdActive;
+}
+
+QString ExecutionController::startBlockingReason() const
+{
+    if (m_emergencyStopActive)
+        return kEmergencyStopReason;
+    StationReadiness *readiness = stationReadiness();
+    if (readiness && !readiness->canPerform(QStringLiteral("start"))) {
+        const QString reason = readiness->blockingReason(QStringLiteral("start"));
+        return reason.isEmpty() ? QStringLiteral("设备未满足开工资格") : reason;
+    }
+    if (m_holdActive)
+        return QStringLiteral("保持条件有效，禁止启动");
+    return {};
 }
 
 void ExecutionController::setHoldActive(bool active)
@@ -68,15 +117,34 @@ void ExecutionController::setAutoResumeOnHoldClear(bool enabled)
 
 void ExecutionController::start()
 {
+    if (m_emergencyStopActive) {
+        setPauseReason(kEmergencyStopReason);
+        emit actionRejected(QStringLiteral("start"), kEmergencyStopReason);
+        return;
+    }
     if (!AuthManager::permit(QStringLiteral("run.execute"), QStringLiteral("启动执行"))) {
         setPauseReason(QStringLiteral("当前用户无权启动执行"));
         emit actionRejected(QStringLiteral("start"), pauseReason());
         return;
     }
+    StationReadiness *readiness = stationReadiness();
+    if (readiness && !readiness->canPerform(QStringLiteral("start"))) {
+        const QString reason = readiness->blockingReason(QStringLiteral("start"));
+        const QString message = reason.isEmpty()
+                ? QStringLiteral("设备未满足开工资格") : reason;
+        setPauseReason(message);
+        emit actionRejected(QStringLiteral("start"), message);
+        return;
+    }
     if (m_holdActive) {
-        m_holdPauseActive = true;
         setPauseReason(QStringLiteral("保持条件有效，禁止启动"));
-        setMode(Paused);
+        // 仅当此前确实在运行/暂停时才标记 hold 暂停；从 Stopped 被拒的启动不能
+        // 留下 holdPauseActive，否则 hold 解除后 autoResume 会自动把机器带入 Running。
+        if (m_mode != Stopped) {
+            m_holdPauseActive = true;
+            setMode(Paused);
+        }
+        emit actionRejected(QStringLiteral("start"), pauseReason());
         return;
     }
 
@@ -127,9 +195,23 @@ void ExecutionController::clearResumeGuard()
 
 void ExecutionController::requestResume()
 {
+    if (m_emergencyStopActive) {
+        setPauseReason(kEmergencyStopReason);
+        emit actionRejected(QStringLiteral("resume"), kEmergencyStopReason);
+        return;
+    }
     if (!AuthManager::permit(QStringLiteral("run.execute"), QStringLiteral("继续执行"))) {
         setPauseReason(QStringLiteral("当前用户无权继续执行"));
         emit actionRejected(QStringLiteral("resume"), pauseReason());
+        return;
+    }
+    StationReadiness *readiness = stationReadiness();
+    if (readiness && !readiness->canPerform(QStringLiteral("resume"))) {
+        const QString reason = readiness->blockingReason(QStringLiteral("resume"));
+        const QString message = reason.isEmpty()
+                ? QStringLiteral("设备未满足继续执行资格") : reason;
+        setPauseReason(message);
+        emit actionRejected(QStringLiteral("resume"), message);
         return;
     }
     if (!m_resumeBlockedReason.isEmpty()) {
@@ -172,6 +254,38 @@ void ExecutionController::stop()
         emit executionStateChanged();
     }
     setMode(Stopped);
+}
+
+void ExecutionController::latchEmergencyStop()
+{
+    if (!m_emergencyStopActive) {
+        m_emergencyStopActive = true;
+        emit emergencyStopActiveChanged();
+        emit executionStateChanged();
+    }
+    stop();
+    setPauseReason(kEmergencyStopReason);
+}
+
+void ExecutionController::clearEmergencyStop()
+{
+    if (!m_emergencyStopActive)
+        return;
+    StationReadiness *readiness = stationReadiness();
+    if (readiness && !readiness->canPerform(QStringLiteral("resetEmergency"))) {
+        const QString reason =
+            readiness->blockingReason(QStringLiteral("resetEmergency"));
+        const QString message = reason.isEmpty()
+                ? QStringLiteral("尚不满足急停复位条件") : reason;
+        setPauseReason(message);
+        emit actionRejected(QStringLiteral("clearEmergencyStop"), message);
+        return;
+    }
+    m_emergencyStopActive = false;
+    emit emergencyStopActiveChanged();
+    emit executionStateChanged();
+    if (m_pauseReason == kEmergencyStopReason)
+        setPauseReason(QString());
 }
 
 bool ExecutionController::beginAction(const QString &actionName)

@@ -25,13 +25,13 @@ public:
     bool isReady() const;
 
     void cancelPending(quint64 epoch);
-    // 当前是否正在执行脚本/条件；stop() 用它等待动作收尾后再拆线程
-    bool isBusy() const { return m_busy.load(std::memory_order_relaxed); }
     bool waitForIdle(int timeoutMs);
     void evaluateCondition(quint64 epoch, quint64 requestId,
-                           const QString &condition, const QVariantMap &context);
+                           const QString &condition, const QVariantMap &context,
+                           bool dryRun = false);
     void runAction(quint64 epoch, quint64 requestId, const QString &action,
-                   const QVariantMap &context, bool resetVerdict = false);
+                   const QVariantMap &context, bool resetVerdict = false,
+                   bool dryRun = false);
     void invokeFunction(quint64 epoch, quint64 requestId, const QString &function,
                         const QVariantList &arguments);
 
@@ -51,7 +51,8 @@ private:
         QString verdict;
     };
 
-    InvocationResult invokeScript(const QString &code, const QVariantMap &context);
+    InvocationResult invokeScript(const QString &code, const QVariantMap &context,
+                                  bool dryRun);
     void postToEngine(quint64 epoch, quint64 requestId, const std::function<void()> &work);
     bool isCurrentEpoch(quint64 epoch) const;
     void setEngineCancelled(bool cancelled);

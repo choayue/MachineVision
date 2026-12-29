@@ -20,7 +20,7 @@ public:
     explicit AbstractAlgorithm(QObject *parent = nullptr);
 
     // 获取算法名称
-    QString name() const { return m_name; }
+    Q_INVOKABLE QString name() const { return m_name; }
     // 设置算法名称，修改后发射 nameChanged 信号
     void setName(const QString &name);
 
@@ -29,7 +29,7 @@ public:
     // 纯虚函数，处理输入数据并返回处理结果
     // @param input 输入数据的键值对
     // @return 处理结果的键值对
-    virtual QVariantMap process(const QVariantMap &input) = 0;
+    Q_INVOKABLE virtual QVariantMap process(const QVariantMap &input) = 0;
 
 signals:
     // 当算法名称变更时发射

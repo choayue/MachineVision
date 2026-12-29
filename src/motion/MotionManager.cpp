@@ -77,8 +77,15 @@ QVariantMap defaultAxis(const QString &id, int index)
 
 QVariantList defaultAxes()
 {
-    // 默认配置对应"最小示例"：单轴取图检测
-    return { defaultAxis(QStringLiteral("X"), 0) };
+    // 首个默认轴直接使用设备模拟器的 OpenPLC 寄存器约定；后续新增轴仍由
+    // defaultAxis() 保持模拟，避免无意中驱动现场设备。
+    QVariantMap xAxis = defaultAxis(QStringLiteral("X"), 0);
+    xAxis.insert(QStringLiteral("simulate"), false);
+    xAxis.insert(QStringLiteral("connectionName"), QStringLiteral("modbus1"));
+    xAxis.insert(QStringLiteral("ip"), QStringLiteral("127.0.0.1"));
+    xAxis.insert(QStringLiteral("port"), 15020);
+    xAxis.insert(QStringLiteral("feedbackRegister"), 100);
+    return { xAxis };
 }
 
 // 默认点位：拍照位 / 原点（与 examples/simple-inspect 对应）
@@ -233,6 +240,11 @@ void MotionWorker::requestStop()
     m_cancelRequested.store(true, std::memory_order_relaxed);
 }
 
+void MotionWorker::clearCancelRequest()
+{
+    m_cancelRequested.store(false, std::memory_order_relaxed);
+}
+
 bool MotionWorker::cancellationRequested() const
 {
     return m_cancelRequested.load(std::memory_order_relaxed);
@@ -271,7 +283,6 @@ QVariantMap MotionWorker::executeBlocking(const QString &action, const QVariant 
                                           const QVariantList &axes,
                                           const QVariantList &points)
 {
-    m_cancelRequested.store(false, std::memory_order_relaxed);
     if (action == QStringLiteral("stopAll"))
         return stopAxes(axes, QStringLiteral("全部轴已停止"));
     if (action == QStringLiteral("homeAll") || action == QStringLiteral("homeAxis"))
@@ -280,6 +291,8 @@ QVariantMap MotionWorker::executeBlocking(const QString &action, const QVariant 
         return executeMovePoint(target, axes, points);
     if (action == QStringLiteral("moveAxes"))
         return executeMoveAxes(target, axes);
+    if (action == QStringLiteral("jog"))
+        return executeJog(target, axes);
     return {{QStringLiteral("ok"), false},
             {QStringLiteral("message"), QStringLiteral("未知运动动作：%1").arg(action)}};
 }
@@ -346,10 +359,14 @@ QVariantMap MotionWorker::executeHome(const QVariant &target, const QVariantList
         // 真实轴回零后必须回读反馈寄存器，而不是拿模拟缓存（那里恒为 0）
         QString readError;
         const QVariantMap position = readAxisPosition(axis, &readError);
-        if (position.value(QStringLiteral("ok")).toBool())
+        if (position.value(QStringLiteral("ok")).toBool()) {
             positions.insert(id, position.value(QStringLiteral("value")));
-        else
-            positions.insert(id, m_simulatedPositions.value(id, 0.0));
+            rememberPosition(id, position.value(QStringLiteral("value")).toDouble());
+        } else {
+            const double fallback = m_simulatedPositions.value(id, 0.0);
+            positions.insert(id, fallback);
+            rememberPosition(id, fallback);
+        }
     }
     return {{QStringLiteral("ok"), true},
             {QStringLiteral("message"), QStringLiteral("轴回零完成")},
@@ -448,9 +465,134 @@ QVariantMap MotionWorker::executeMoveAxes(const QVariant &target,
     if (cancellationRequested())
         return stopAxes(movedAxes, QStringLiteral("运动已停止"));
 
+    // 记录已到达位置：没有反馈寄存器的轴也能作为下次相对点动的基准
+    for (auto it = positions.cbegin(); it != positions.cend(); ++it)
+        rememberPosition(it.key(), it.value().toDouble());
+
     return {{QStringLiteral("ok"), true},
             {QStringLiteral("message"), QStringLiteral("已到达目标点位")},
             {QStringLiteral("positions"), positions}};
+}
+
+bool MotionWorker::currentAxisPosition(const QVariantMap &axis, double *value,
+                                       QString *error)
+{
+    const QString id = axisId(axis);
+    if (axis.value(QStringLiteral("simulate"), false).toBool()) {
+        *value = m_simulatedPositions.value(id, 0.0);
+        return true;
+    }
+    if (axis.value(QStringLiteral("feedbackRegister"), -1).toInt() >= 0) {
+        const QVariantMap position = readAxisPosition(axis, error);
+        if (position.value(QStringLiteral("ok")).toBool()) {
+            *value = position.value(QStringLiteral("value")).toDouble();
+            rememberPosition(id, *value);
+            return true;
+        }
+        return false;
+    }
+    // 位置寄存器通常只写；退回最近一次运动记录的目标位置
+    if (m_simulatedPositions.contains(id)) {
+        *value = m_simulatedPositions.value(id);
+        return true;
+    }
+    if (error)
+        *error = QStringLiteral("%1 轴未配置反馈位置寄存器，无法相对点动").arg(id);
+    return false;
+}
+
+bool MotionWorker::applyAxisTarget(const QVariantMap &axis, double coordinate,
+                                   int speedOverride, QString *error)
+{
+    const int speed = speedOverride > 0
+            ? speedOverride : axis.value(QStringLiteral("speed")).toInt();
+    if (!writeAxisRegister(axis, QStringLiteral("speedRegister"), speed, error)
+            || !writeAxisRegister(axis, QStringLiteral("accelerationRegister"),
+                                  axis.value(QStringLiteral("acceleration")).toInt(), error)
+            || !writeAxisPosition(axis, coordinate, error)
+            || !writeAxisRegister(axis, QStringLiteral("commandRegister"),
+                                  axis.value(QStringLiteral("moveCommand")).toInt(), error)) {
+        return false;
+    }
+    return true;
+}
+
+QVariantMap MotionWorker::executeJog(const QVariant &target, const QVariantList &axes)
+{
+    const QVariantMap params = target.toMap();
+    const QString requestedAxis = params.value(QStringLiteral("axisId")).toString()
+            .trimmed().toUpper();
+    const double step = params.value(QStringLiteral("step")).toDouble();
+    const int speed = params.value(QStringLiteral("speed")).toInt();
+    const bool continuous = params.value(QStringLiteral("continuous")).toBool();
+    if (requestedAxis.isEmpty() || qFuzzyIsNull(step))
+        return {{QStringLiteral("ok"), false},
+                {QStringLiteral("message"), QStringLiteral("点动参数无效")}};
+
+    QVariantMap axis;
+    for (const QVariant &value : axes) {
+        const QVariantMap item = value.toMap();
+        if (item.value(QStringLiteral("enabled"), true).toBool()
+                && axisId(item) == requestedAxis) {
+            axis = item;
+            break;
+        }
+    }
+    if (axis.isEmpty())
+        return {{QStringLiteral("ok"), false},
+                {QStringLiteral("message"), QStringLiteral("未找到可点动的轴：%1")
+                 .arg(requestedAxis)}};
+
+    QString error;
+    double position = 0.0;
+    if (!currentAxisPosition(axis, &position, &error))
+        return {{QStringLiteral("ok"), false},
+                {QStringLiteral("message"), QStringLiteral("点动失败：%1").arg(error)}};
+
+    const bool simulate = axis.value(QStringLiteral("simulate"), false).toBool();
+    const QString id = axisId(axis);
+    QVariantMap resultPositions;
+    do {
+        if (cancellationRequested())
+            break;
+        position += step;
+        if (simulate) {
+            rememberPosition(id, position);
+        } else {
+            if (!applyAxisTarget(axis, position, speed, &error)) {
+                stopAxes(QVariantList() << axis, QString());
+                return {{QStringLiteral("ok"), false},
+                        {QStringLiteral("message"), QStringLiteral("%1 轴点动失败：%2")
+                         .arg(id, error)}};
+            }
+            if (!sleepUnlessCancelled(qMax(30, axis.value(QStringLiteral("settleMs")).toInt()))) {
+                stopAxes(QVariantList() << axis, QString());
+                break;
+            }
+            if (!waitForDone(axis, boundedTimeout(axis, QStringLiteral("timeoutMs"), 10000),
+                             &error)) {
+                stopAxes(QVariantList() << axis, QString());
+                if (cancellationRequested())
+                    break;
+                return {{QStringLiteral("ok"), false},
+                        {QStringLiteral("message"), QStringLiteral("%1 轴点动等待失败：%2")
+                         .arg(id, error)}};
+            }
+            rememberPosition(id, position);
+        }
+        resultPositions.insert(id, position);
+        emit jogProgress(resultPositions);
+        if (!continuous)
+            break;
+        // 连续点动按步距重复移动；间隔让出总线并检查取消标志
+        if (!sleepUnlessCancelled(simulate ? 20 : 40))
+            break;
+    } while (true);
+
+    return {{QStringLiteral("ok"), true},
+            {QStringLiteral("message"), continuous
+             ? QStringLiteral("连续点动已停止") : QStringLiteral("点动完成")},
+            {QStringLiteral("positions"), resultPositions}};
 }
 
 QVariantMap MotionWorker::stopAxes(const QVariantList &axes, const QString &message)
@@ -479,6 +621,17 @@ bool MotionWorker::writeAxisPosition(const QVariantMap &axis, double value,
     if (address < 0) {
         if (error)
             *error = QStringLiteral("未配置目标位置寄存器");
+        return false;
+    }
+    // 范围校验：避免 scaled 值窄化到 qint32/quint16 时回绕成完全不同（可能反向）的位置
+    const double scale = axis.value(QStringLiteral("positionScale"), 1.0).toDouble();
+    const qint64 scaled = qRound64(value * (scale == 0.0 ? 1.0 : scale));
+    const int words = qBound(1, axis.value(QStringLiteral("positionWords"), 2).toInt(), 2);
+    const qint64 upper = words == 1 ? 32767 : 2147483647LL;
+    const qint64 lower = words == 1 ? -32768 : -2147483648LL;
+    if (scaled > upper || scaled < lower) {
+        if (error)
+            *error = QStringLiteral("目标位置超出寄存器范围：%1").arg(value);
         return false;
     }
     QVariantList registers;
@@ -551,7 +704,6 @@ bool MotionWorker::waitForDone(const QVariantMap &axis, int timeoutMs, QString *
 
 QVariantMap MotionWorker::readPositionsBlocking(const QVariantList &axes)
 {
-    m_cancelRequested.store(false, std::memory_order_relaxed);
     QVariantMap positions;
     QStringList errors;
     for (const QVariant &value : axes) {
@@ -564,9 +716,10 @@ QVariantMap MotionWorker::readPositionsBlocking(const QVariantList &axes)
         }
         QString error;
         const QVariantMap position = readAxisPosition(axis, &error);
-        if (position.value(QStringLiteral("ok")).toBool())
+        if (position.value(QStringLiteral("ok")).toBool()) {
             positions.insert(axisId(axis), position.value(QStringLiteral("value")));
-        else
+            rememberPosition(axisId(axis), position.value(QStringLiteral("value")).toDouble());
+        } else
             errors.append(axisId(axis) + QStringLiteral(": ") + error);
     }
     return {{QStringLiteral("ok"), errors.isEmpty()},
@@ -592,15 +745,18 @@ QVariantMap MotionWorker::readAxisPosition(const QVariantMap &axis, QString *err
 
 QModbusClient *MotionWorker::clientForAxis(const QVariantMap &axis, QString *error)
 {
-    const QString connectionName = axis.value(QStringLiteral("connectionName")).toString();
-    const QString ip = axis.value(QStringLiteral("ip")).toString();
+    const QString connectionName = axis.value(QStringLiteral("connectionName")).toString().trimmed();
+    const QString ip = axis.value(QStringLiteral("ip")).toString().trimmed();
     const int port = axis.value(QStringLiteral("port")).toInt();
-    if (connectionName.isEmpty() || ip.isEmpty() || port <= 0) {
+    if (ip.isEmpty() || port <= 0 || port > 65535) {
         if (error)
-            *error = QStringLiteral("未配置 Modbus TCP 连接");
+            *error = ip.isEmpty()
+                    ? QStringLiteral("未配置 Modbus TCP 地址")
+                    : QStringLiteral("Modbus TCP 端口必须在 1-65535 之间");
         return nullptr;
     }
-    const QString key = QStringLiteral("%1|%2|%3").arg(connectionName, ip,
+    const QString key = QStringLiteral("%1|%2|%3").arg(
+            connectionName.isEmpty() ? QStringLiteral("direct") : connectionName, ip,
                                                       QString::number(port));
     QModbusClient *client = m_clients.value(key);
     if (!client) {
@@ -620,22 +776,33 @@ QModbusClient *MotionWorker::clientForAxis(const QVariantMap &axis, QString *err
     QEventLoop loop;
     QTimer timer;
     timer.setSingleShot(true);
+    QTimer cancelTimer;
+    cancelTimer.setInterval(25);
     const int timeout = boundedTimeout(axis, QStringLiteral("connectTimeoutMs"), 3000);
     QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+    QObject::connect(&cancelTimer, &QTimer::timeout, &loop, [this, &loop]() {
+        if (cancellationRequested())
+            loop.quit();
+    });
     const auto stateConnection = QObject::connect(client, &QModbusClient::stateChanged,
                                                   &loop, [&](QModbusDevice::State state) {
         if (state == QModbusDevice::ConnectedState)
             loop.quit();
     });
     timer.start(timeout);
+    cancelTimer.start();
     client->connectDevice();
     if (client->state() != QModbusDevice::ConnectedState)
         loop.exec();
+    cancelTimer.stop();
     QObject::disconnect(stateConnection);
     if (client->state() != QModbusDevice::ConnectedState) {
         if (error)
-            *error = client->errorString().isEmpty()
-                    ? QStringLiteral("Modbus TCP 连接超时") : client->errorString();
+            *error = cancellationRequested()
+                    ? QStringLiteral("操作已取消")
+                    : client->errorString().isEmpty()
+                      ? QStringLiteral("Modbus TCP 连接超时")
+                      : client->errorString();
         return nullptr;
     }
     return client;
@@ -659,15 +826,25 @@ QVariantList MotionWorker::readHoldingRegisters(const QVariantMap &axis, int add
     QEventLoop loop;
     QTimer timer;
     timer.setSingleShot(true);
+    QTimer cancelTimer;
+    cancelTimer.setInterval(25);
     QObject::connect(reply, &QModbusReply::finished, &loop, &QEventLoop::quit);
     QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+    QObject::connect(&cancelTimer, &QTimer::timeout, &loop, [this, &loop]() {
+        if (cancellationRequested())
+            loop.quit();
+    });
     timer.start(2500);
+    cancelTimer.start();
     if (!reply->isFinished())
         loop.exec();
+    cancelTimer.stop();
     if (!reply->isFinished()) {
         reply->deleteLater();
         if (error)
-            *error = QStringLiteral("寄存器读取超时");
+            *error = cancellationRequested()
+                    ? QStringLiteral("操作已取消")
+                    : QStringLiteral("寄存器读取超时");
         return {};
     }
     if (reply->error() != QModbusDevice::NoError) {
@@ -709,15 +886,25 @@ bool MotionWorker::writeHoldingRegisters(const QVariantMap &axis, int address,
     QEventLoop loop;
     QTimer timer;
     timer.setSingleShot(true);
+    QTimer cancelTimer;
+    cancelTimer.setInterval(25);
     QObject::connect(reply, &QModbusReply::finished, &loop, &QEventLoop::quit);
     QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+    QObject::connect(&cancelTimer, &QTimer::timeout, &loop, [this, &loop]() {
+        if (cancellationRequested())
+            loop.quit();
+    });
     timer.start(2500);
+    cancelTimer.start();
     if (!reply->isFinished())
         loop.exec();
+    cancelTimer.stop();
     if (!reply->isFinished()) {
         reply->deleteLater();
         if (error)
-            *error = QStringLiteral("寄存器写入超时");
+            *error = cancellationRequested()
+                    ? QStringLiteral("操作已取消")
+                    : QStringLiteral("寄存器写入超时");
         return false;
     }
     const bool ok = reply->error() == QModbusDevice::NoError;
@@ -760,7 +947,9 @@ MotionManager::~MotionManager()
         return;
     m_worker->requestStop();
     m_workerThread.quit();
-    m_workerThread.wait(3000);
+    // 等待中的 Modbus 事件循环会观察取消标志并提前退出。此处必须真正
+    // join 工作线程，不能超时后销毁仍在运行的 QThread。
+    m_workerThread.wait();
     m_worker = nullptr;
 }
 
@@ -802,6 +991,15 @@ void MotionManager::connectWorker()
         emit operationFinished(m_activeAction, m_activeTarget.toString(), ok, message);
         m_activeAction.clear();
         m_activeTarget.clear();
+    }, Qt::QueuedConnection);
+    connect(m_worker, &MotionWorker::jogProgress, this,
+            [this](const QVariantMap &positions) {
+        if (!m_busy || m_activeAction != QStringLiteral("jog"))
+            return;
+        QVariantMap merged = m_currentPositions;
+        for (auto it = positions.cbegin(); it != positions.cend(); ++it)
+            merged.insert(it.key(), it.value());
+        setCurrentPositions(merged);
     }, Qt::QueuedConnection);
     connect(m_worker, &MotionWorker::positionsRead, this,
             [this](quint64 requestId, bool ok, const QString &message,
@@ -896,6 +1094,17 @@ QVariantList MotionManager::validateConfiguration(const QVariantList &axes,
         }
         if (axis.value(QStringLiteral("simulate"), false).toBool())
             continue;
+        const QString connectionName =
+                axis.value(QStringLiteral("connectionName")).toString().trimmed();
+        if (connectionName.isEmpty()) {
+            const QString ip = axis.value(QStringLiteral("ip")).toString().trimmed();
+            const int port = axis.value(QStringLiteral("port"), 0).toInt();
+            if (ip.isEmpty())
+                addIssue(QStringLiteral("轴 %1 未配置 Modbus TCP 地址").arg(axisId), true);
+            if (port <= 0 || port > 65535)
+                addIssue(QStringLiteral("轴 %1 的 Modbus TCP 端口必须在 1-65535 之间")
+                             .arg(axisId), true);
+        }
         if (axis.value(QStringLiteral("positionRegister"), -1).toInt() < 0)
             addIssue(QStringLiteral("轴 %1 未配置目标位置寄存器").arg(axisId), true);
         if (axis.value(QStringLiteral("commandRegister"), -1).toInt() < 0)
@@ -995,14 +1204,22 @@ QVariantMap MotionManager::executionConfiguration() const
     for (const QVariant &value : m_axes) {
         QVariantMap axis = value.toMap();
         if (!axis.value(QStringLiteral("simulate"), false).toBool() && m_connectionManager) {
-            QObject *connection = nullptr;
-            QMetaObject::invokeMethod(m_connectionManager, "connection", Qt::DirectConnection,
-                                      Q_RETURN_ARG(QObject *, connection),
-                                      Q_ARG(QString, axis.value(QStringLiteral("connectionName")).toString()));
-            if (connection) {
-                axis.insert(QStringLiteral("ip"), connection->property("ipAddress"));
-                axis.insert(QStringLiteral("port"), connection->property("port"));
-                axis.insert(QStringLiteral("slaveId"), connection->property("slaveId"));
+            const QString connectionName =
+                    axis.value(QStringLiteral("connectionName")).toString().trimmed();
+            if (!connectionName.isEmpty()) {
+                QObject *connection = nullptr;
+                QMetaObject::invokeMethod(m_connectionManager, "connection", Qt::DirectConnection,
+                                          Q_RETURN_ARG(QObject *, connection),
+                                          Q_ARG(QString, connectionName));
+                if (connection) {
+                    axis.insert(QStringLiteral("ip"), connection->property("ipAddress"));
+                    axis.insert(QStringLiteral("port"), connection->property("port"));
+                    axis.insert(QStringLiteral("slaveId"), connection->property("slaveId"));
+                } else {
+                    // 显式选择了命名连接但运行时对象已不存在时，不回退到轴内旧 IP/端口
+                    axis.insert(QStringLiteral("ip"), QString());
+                    axis.insert(QStringLiteral("port"), 0);
+                }
             }
         }
         preparedAxes.append(axis);
@@ -1039,6 +1256,17 @@ bool MotionManager::moveAxes(const QVariantMap &positions)
     return startOperation(QStringLiteral("moveAxes"), positions);
 }
 
+bool MotionManager::jogAxis(const QString &axisId, double step, double speed,
+                            bool continuous)
+{
+    QVariantMap target;
+    target.insert(QStringLiteral("axisId"), axisId);
+    target.insert(QStringLiteral("step"), step);
+    target.insert(QStringLiteral("speed"), speed);
+    target.insert(QStringLiteral("continuous"), continuous);
+    return startOperation(QStringLiteral("jog"), target);
+}
+
 void MotionManager::stopAll()
 {
     requestStopFromAnyThread();
@@ -1069,6 +1297,7 @@ bool MotionManager::readPositions()
     m_activeTarget.clear();
     setBusy(true);
     setStatusText(QStringLiteral("正在读取轴位置"));
+    m_worker->clearCancelRequest();
     if (!QMetaObject::invokeMethod(
             m_worker, "startReadPositions", Qt::QueuedConnection,
             Q_ARG(quint64, m_activeRequestId),
@@ -1098,6 +1327,8 @@ bool MotionManager::startOperation(const QString &action, const QVariant &target
     setBusy(true);
     setLastError(QString());
     setStatusText(QStringLiteral("正在执行运动动作"));
+    // 在派发前清取消标志：派发后、执行前到达的停止会被保留并生效
+    m_worker->clearCancelRequest();
     if (!QMetaObject::invokeMethod(
             m_worker, "startOperation", Qt::QueuedConnection,
             Q_ARG(quint64, m_activeRequestId),
@@ -1151,6 +1382,7 @@ QVariantMap MotionManager::executeSynchronously(const QString &action,
     }, Qt::QueuedConnection);
 
     QVariantMap result;
+    m_worker->clearCancelRequest();
     const bool invoked = QMetaObject::invokeMethod(
         m_worker, "executeBlocking", Qt::BlockingQueuedConnection,
         Q_RETURN_ARG(QVariantMap, result), Q_ARG(QString, action),

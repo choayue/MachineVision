@@ -2,6 +2,7 @@
 #define EXECUTIONCONTROLLER_H
 
 #include <QObject>
+#include <QPointer>
 #include <QtQml/qqmlregistration.h>
 
 class ExecutionController : public QObject
@@ -9,6 +10,8 @@ class ExecutionController : public QObject
     Q_OBJECT
     QML_ELEMENT
 
+    Q_PROPERTY(QObject *stationReadiness READ stationReadinessObject
+               WRITE setStationReadiness NOTIFY stationReadinessChanged)
     Q_PROPERTY(Mode mode READ mode NOTIFY modeChanged)
     Q_PROPERTY(QString modeText READ modeText NOTIFY modeChanged)
     Q_PROPERTY(QString pauseReason READ pauseReason NOTIFY pauseReasonChanged)
@@ -23,6 +26,8 @@ class ExecutionController : public QObject
                NOTIFY resumeBlockedReasonChanged)
     Q_PROPERTY(bool resumeBlocked READ resumeBlocked
                NOTIFY resumeBlockedReasonChanged)
+    Q_PROPERTY(bool emergencyStopActive READ emergencyStopActive
+               NOTIFY emergencyStopActiveChanged)
 
 public:
     enum Mode : int {
@@ -46,14 +51,23 @@ public:
     bool autoResumeOnHoldClear() const { return m_autoResumeOnHoldClear; }
     QString resumeBlockedReason() const { return m_resumeBlockedReason; }
     bool resumeBlocked() const { return !m_resumeBlockedReason.isEmpty(); }
+    bool emergencyStopActive() const { return m_emergencyStopActive; }
+    QObject *stationReadinessObject() const;
+    void setStationReadiness(QObject *readiness);
+    class StationReadiness *stationReadiness() const;
 
     void setHoldActive(bool active);
     void setAutoResumeOnHoldClear(bool enabled);
 
     Q_INVOKABLE void start();
+    Q_INVOKABLE bool startAllowed() const;
+    Q_INVOKABLE QString startBlockingReason() const;
     Q_INVOKABLE void requestPause(const QString &reason = QStringLiteral("操作员暂停"));
     Q_INVOKABLE void requestResume();
     Q_INVOKABLE void stop();
+    // 软件急停锁存：置位后立即 stop，只能由操作员确认后 clear 复位
+    Q_INVOKABLE void latchEmergencyStop();
+    Q_INVOKABLE void clearEmergencyStop();
     // 由主界面根据 Logger 告警状态设置；空字符串表示允许恢复
     Q_INVOKABLE void setResumeGuard(const QString &reason);
     Q_INVOKABLE void clearResumeGuard();
@@ -65,6 +79,7 @@ public:
     Q_INVOKABLE bool waitForExecute(int timeoutMs = -1);
 
 signals:
+    void stationReadinessChanged();
     void modeChanged();
     void executionStateChanged();
     void pauseReasonChanged();
@@ -72,6 +87,7 @@ signals:
     void holdActiveChanged();
     void autoResumeOnHoldClearChanged();
     void resumeBlockedReasonChanged();
+    void emergencyStopActiveChanged();
     void actionRejected(const QString &actionName, const QString &reason);
 
 private:
@@ -88,6 +104,8 @@ private:
     bool m_manualPauseActive{false};
     bool m_resumeAfterAction{false};
     QString m_resumeBlockedReason;
+    bool m_emergencyStopActive{false};
+    QPointer<QObject> m_stationReadiness;
 };
 
 #endif // EXECUTIONCONTROLLER_H

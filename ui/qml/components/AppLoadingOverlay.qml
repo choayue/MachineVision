@@ -20,74 +20,103 @@ Item {
 
     Rectangle {
         anchors.fill: parent
-        color: Theme.canvas
-        opacity: 0.96
+        color: Theme.canvasDeep
     }
 
-    ColumnLayout {
+    // 拦截输入：遮罩期间禁止操作下层界面（启动/关闭流程不应可交互）
+    MouseArea {
+        anchors.fill: parent
+        acceptedButtons: Qt.AllButtons
+        hoverEnabled: true
+        preventStealing: true
+        onWheel: wheel.accepted = true
+    }
+
+    Rectangle {
         anchors.centerIn: parent
-        width: Math.min(460, parent.width - 80)
-        spacing: 14
+        width: Math.min(360, parent.width - 48)
+        height: loadingColumn.implicitHeight + 48
+        radius: Theme.dialogRadius
+        color: Theme.panel
+        border.width: 1
+        border.color: Theme.border
 
-        Rectangle {
-            Layout.alignment: Qt.AlignHCenter
-            Layout.preferredWidth: 56
-            Layout.preferredHeight: 56
-            radius: 14
-            color: Theme.accent
-
-            Label {
-                anchors.centerIn: parent
-                text: "MV"
-                color: Theme.textOnAccent
-                font.family: Theme.fontFamily
-                font.pixelSize: 22
-                font.weight: Font.DemiBold
-            }
-        }
-
-        Label {
-            Layout.alignment: Qt.AlignHCenter
-            text: root.title
-            color: Theme.textPrimary
-            font.family: Theme.fontFamily
-            font.pixelSize: 20
-            font.weight: Font.DemiBold
-        }
-
-        Label {
-            Layout.fillWidth: true
-            Layout.alignment: Qt.AlignHCenter
-            Layout.topMargin: 2
-            horizontalAlignment: Text.AlignHCenter
-            text: root.status
-            color: Theme.textSecondary
-            font.family: Theme.fontFamily
-            font.pixelSize: Theme.fontCaption
-            wrapMode: Text.WordWrap
-        }
-
-        Rectangle {
-            Layout.fillWidth: true
-            Layout.preferredHeight: 6
-            radius: 3
-            color: Theme.surfaceMuted
+        ColumnLayout {
+            id: loadingColumn
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.margins: 24
+            spacing: 10
 
             Rectangle {
-                width: parent.width * Math.max(0, Math.min(1, root.progress))
-                height: parent.height
-                radius: parent.radius
-                color: root.closing ? Theme.danger : Theme.accent
-                Behavior on width { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+                Layout.alignment: Qt.AlignHCenter
+                Layout.preferredWidth: 36
+                Layout.preferredHeight: 36
+                radius: Theme.controlRadius
+                color: Theme.accent
+
+                Label {
+                    anchors.centerIn: parent
+                    text: "MV"
+                    color: Theme.textOnAccent
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontControl
+                    font.weight: Font.Bold
+                }
+            }
+
+            Label {
+                Layout.alignment: Qt.AlignHCenter
+                text: root.title
+                color: Theme.textPrimary
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontTitle
+                font.weight: Font.DemiBold
+            }
+
+            Label {
+                Layout.fillWidth: true
+                Layout.alignment: Qt.AlignHCenter
+                horizontalAlignment: Text.AlignHCenter
+                text: root.status
+                color: Theme.textMuted
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontTable
+                lineHeight: 17
+                lineHeightMode: Text.FixedHeight
+                wrapMode: Text.WordWrap
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.topMargin: 2
+                Layout.preferredHeight: 3
+                radius: 1.5
+                color: Theme.surfaceMuted
+
+                Rectangle {
+                    width: parent.width * Math.max(0, Math.min(1, root.progress))
+                    height: parent.height
+                    radius: parent.radius
+                    color: root.closing ? Theme.danger : Theme.accent
+                    Behavior on width {
+                        NumberAnimation {
+                            duration: Theme.motionFast
+                            easing.type: Theme.easingEnter
+                        }
+                    }
+                }
+            }
+
+            Label {
+                Layout.alignment: Qt.AlignHCenter
+                text: Math.round(root.progress * 100) + "%"
+                color: Theme.data
+                font.family: Theme.fontFamilyMono
+                font.pixelSize: Theme.fontCaption
             }
         }
-
-        Label {
-            Layout.alignment: Qt.AlignHCenter
-            text: Math.round(root.progress * 100) + "%"
-            color: Theme.textMuted
-            font.family: Theme.fontFamilyMono
-            font.pixelSize: Theme.fontCaption
-        }
     }
+
 }

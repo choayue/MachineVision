@@ -1,7 +1,7 @@
 # MachineVision
 
-基于 Qt 6 和 QML 的机器视觉桌面应用。项目支持模拟相机、Aravis GenICam
-相机插件、海康 MVS 相机插件、算法脚本、Modbus TCP/串口连接以及全局变量和
+基于 Qt 6 和 QML 的机器视觉桌面应用。项目支持 Aravis GenICam 相机插件、
+海康 MVS 相机插件、算法脚本、Modbus TCP/串口连接以及全局变量和
 运行状态监控。
 
 ## 目录结构
@@ -13,32 +13,33 @@ MachineVision/
 │   ├── Modules.cmake               # C++/QML 业务模块
 │   ├── HikCameraPlugin.cmake       # 海康相机插件构建
 │   ├── AravisCameraPlugin.cmake    # Aravis 相机插件构建
+│   ├── ExampleAlgorithmPlugin.cmake# 示例算法插件构建
 │   ├── Application.cmake           # 主程序与 QML 文件
 │   ├── Deployment.cmake            # 插件部署和安装
 │   └── (Tests.cmake / DeviceSimulator.cmake 仅本地开发，不提交)
 ├── src/
 │   ├── app/                        # 应用入口 main.cpp
-│   ├── algorithms/                 # 算法接口、默认算法和算法管理
+│   ├── algorithms/                 # 算法接口、内置算法及脚本/配方算法实例管理
 │   │   └── script/                 # JavaScript 脚本引擎和脚本 API
-│   ├── cameras/                    # 相机管理、插件发现和模拟相机
+│   ├── cameras/                    # 相机管理、插件发现和自动化测试替身
 │   ├── connections/                # Modbus TCP/RTU、串口和连接抽象
 │   ├── configuration/              # 本地 JSON 配置
 │   ├── logging/                    # 全局日志
-│   ├── plugin_api/                 # 相机插件稳定接口
+│   ├── plugin_api/                 # 相机/算法插件稳定接口
 │   ├── recipes/                    # 整机产品配方快照管理
 │   ├── system/                     # 系统资源监控
 │   └── variables/                  # 全局变量管理
 ├── ui/qml/
 │   ├── Main.qml                    # 应用主窗口
 │   ├── MainContent.qml             # 业务对象装配和页面切换
-│   ├── components/                 # Fluent 控件、顶栏、底栏、图像窗口
+│   ├── components/                 # Fluent 控件、左侧导航栏、底栏、图像窗口
 │   ├── pages/                      # 运行、配方、连接、相机、运动、脚本、状态机、诊断等页面
 │   ├── panels/                     # 可复用的设置面板（连接、状态机右栏、状态图画布）
 │   ├── logic/                      # 页面逻辑（状态机文档层）
 │   └── dialogs/                    # 算法编辑、全局变量弹窗
 ├── plugins/aravis_camera/          # Aravis GenICam 相机插件
 ├── plugins/hik_camera/             # 海康 MVS 相机插件
-├── resources/                      # QML 资源清单和 SVG 图标
+├── plugins/example_algorithm/      # 示例阈值算法插件
 ├── tools/                          # 开发工具：uiShot 截图、i18n 检查；设备模拟器源码仅本地
 ├── tests/                          # 本地测试源码（.gitignore，不提交）
 ├── .dsh/skills/                    # 本仓库的自定义 skill（fluent-design / build）
@@ -73,6 +74,18 @@ cmake -S . -B build
 cmake --build build --target appMachineVision -j4
 ```
 
+首次配置会下载固定版本的 ZXing-C++ 用于条码/二维码识别。完全离线构建可以
+加 `-DMACHINEVISION_WITH_ZXING=OFF`，此时其余视觉工具仍可用。
+
+OCR 通过本机 Tesseract 5 构建；未安装时可加
+`-DMACHINEVISION_WITH_TESSERACT=OFF`。中文识别需要额外安装 `chi_sim`
+语言包，并通过 `TESSDATA_PREFIX` 或 `MACHINEVISION_TESSDATA_PREFIX` 指向
+`tessdata` 目录。应用内“诊断”页可核验 Tesseract 版本、tessdata 路径、
+已安装语言包与条码识别能力，并随故障包导出检测结果。
+
+生产发布前请阅读 [docs/third-party-licenses.md](docs/third-party-licenses.md)，
+其中列出 Qt、ZXing-C++、摄像机 SDK、工业协议库和 PostgreSQL 的许可证边界。
+
 macOS 启动：
 
 ```bash
@@ -89,7 +102,7 @@ cmake --build build -j4
 ctest --test-dir build --output-on-failure
 ```
 
-冒烟测试会构建并加载相机插件，检查插件接口、模拟相机、脚本采集链路以及
+冒烟测试会构建并加载相机插件，检查插件接口、测试采集替身、脚本采集链路以及
 Aravis 虚拟相机取流。
 
 ## 账号与权限
@@ -138,8 +151,10 @@ Aravis 虚拟相机取流。
 机，然后恢复整套设备配置。可通过环境变量 `MACHINEVISION_APP_RECIPE_DIR`
 指定其他配方目录。
 
-相机页中的“相机参数预设”只保存一台相机的曝光、增益、ROI、像素格式等
-参数，与整机产品配方是两个不同层级。
+相机页中的“相机参数预设”只保存一台相机的参数，与整机产品配方是两个不同
+层级。参数表单由 provider/设备声明的 `parameterSchema` 动态生成，预设同时
+记录插件、设备与 schema 身份；未知或厂商扩展参数会原样保留，不兼容预设需
+显式迁移后才能应用，迁移不会改写原预设文件。
 
 ## PostgreSQL 生产数据
 
@@ -204,4 +219,12 @@ SDK 下载地址：
 - macOS：`appMachineVision.app/Contents/PlugIns/MachineVision`
 - Windows/Linux：`<application directory>/plugins`
 
-完整配置和插件说明见 [docs/camera-plugins.md](docs/camera-plugins.md)。
+应用“系统 → 插件管理”页面统一管理相机和算法插件：选择包含插件清单及动态库的
+目录即可安装，用户安装的插件可直接移除，随应用部署的插件标记为只读来源。
+用户插件默认安装在 `$MACHINEVISION_BASE_DIR/Plugins`（未设置时使用应用数据目录
+下的 `plugins`），也可通过 `MACHINEVISION_USER_PLUGIN_PATH` 指定。安装、移除或
+重载插件会卸载全部插件运行时，并释放由插件创建的相机和插件算法实例；内置算法
+不受影响。
+
+相机插件见 [docs/camera-plugins.md](docs/camera-plugins.md)；算法插件接口、
+清单格式和脚本调用方式见 [docs/algorithm-plugins.md](docs/algorithm-plugins.md)。
